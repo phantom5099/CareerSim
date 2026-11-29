@@ -27,10 +27,16 @@ use crate::{
         session::{CreateLoginSessionRecord, LoginSession, SessionId, SessionTokenHash},
         store::{CreateUserRecord, SessionStore, SessionStoreError, UserStore, UserStoreError},
     },
-    agent::session::{StageRef, StoreSessionService},
+    agent::{
+        agent_loop::{AgentLoop, LoopConfig},
+        context::DefaultContextBuilder,
+        session::{SessionEventKind, SessionService, StageRef, StoreSessionService},
+        tool::ToolRegistry,
+    },
     application::{
-        Application, ApplicationError, ApplicationId, ApplicationService, ApplicationStatus,
-        ApplicationView, OfferResponseStatus, OfferView,
+        Application, ApplicationContext, ApplicationError, ApplicationId, ApplicationService,
+        ApplicationStageView, ApplicationStatus, ApplicationView, OfferResponseStatus, OfferView,
+        PendingStageTransitionView,
         store::{ApplicationStore, CreateApplicationRecord},
     },
     catalog::{
@@ -47,6 +53,9 @@ use crate::{
         template::ValidatedTemplate,
     },
     http::router::{AppState, router},
+    interview::InterviewService,
+    llm::{client::ChatResponse, mock::MockLlmClient},
+    pipeline::model::StageOutcome,
     resume::{
         content::ResumeContent,
         model::{ParseStatus, RESUME_LIMIT, Resume, ResumeAttachment, ResumeId},
@@ -1399,92 +1408,456 @@ impl ResumeTextExtractor for StaticTextExtractor {
     }
 }
 
-struct NoopApplicationStore;
+struct InMemoryApplicationStore {
+    rows: Mutex<Vec<Application>>,
+    catalog: Arc<InMemoryCatalogStore>,
+    resumes: Arc<InMemoryResumeStore>,
+    sessions: Arc<StoreSessionService>,
+}
+
+impl InMemoryApplicationStore {
+    fn new(
+        catalog: Arc<InMemoryCatalogStore>,
+        resumes: Arc<InMemoryResumeStore>,
+        sessions: Arc<StoreSessionService>,
+    ) -> Self {
+        Self {
+            rows: Mutex::new(Vec::new()),
+            catalog,
+            resumes,
+            sessions,
+        }
+    }
+
+    async fn build_context_for(
+        &self,
+        owner: UserId,
+        application: Application,
+    ) -> Result<ApplicationContext, ApplicationError> {
+        let (company, job, pipeline) = {
+            let data = self.catalog.data.lock().unwrap();
+            let job = data
+                .jobs
+                .iter()
+                .find(|row| row.deleted_at.is_none() && row.value.id == application.job_id)
+                .map(|row| row.value.clone())
+                .ok_or(ApplicationError::NotFound)?;
+            let project = data
+                .projects
+                .iter()
+                .find(|row| row.deleted_at.is_none() && row.value.id == job.project_id)
+                .map(|row| row.value.clone())
+                .ok_or(ApplicationError::NotFound)?;
+            let company = data
+                .companies
+                .iter()
+                .find(|row| row.deleted_at.is_none() && row.value.id == project.company_id)
+                .map(|row| row.value.clone())
+                .ok_or(ApplicationError::NotFound)?;
+            let pipeline = data
+                .pipelines
+                .iter()
+                .find(|row| row.deleted_at.is_none() && row.value.id == job.pipeline_id)
+                .map(|row| row.value.clone())
+                .ok_or(ApplicationError::NotFound)?;
+            (company, job, pipeline)
+        };
+        let resume_title = self
+            .resumes
+            .data
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.resume.owner == owner && row.resume.id == application.resume_id)
+            .map(|row| row.resume.title.clone());
+        let stages: Vec<ApplicationStageView> = pipeline
+            .definition
+            .stages()
+            .iter()
+            .map(|stage| ApplicationStageView {
+                position: stage.position,
+                kind: stage.kind,
+                title: stage.title.clone(),
+                pass_score: stage.rubric.pass_score.value(),
+            })
+            .collect();
+        let session = self
+            .sessions
+            .load(application.session_id)
+            .await
+            .map_err(|_| ApplicationError::SessionNotFound)?;
+        let latest_score = session
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                SessionEventKind::StageCompleted { evaluation, .. } => {
+                    Some(evaluation.total.value())
+                }
+                _ => None,
+            });
+        let pending_transition = if application.status == ApplicationStatus::Active {
+            session.pending_transition.as_ref().and_then(|pending| {
+                if u32::from(pending.from_position) != application.stage_position {
+                    return None;
+                }
+                let pass_score = stages
+                    .iter()
+                    .find(|stage| stage.position == pending.from_position)
+                    .map_or(0, |stage| stage.pass_score);
+                let next_stage_title = stages
+                    .iter()
+                    .find(|stage| stage.position == pending.next_stage_position)
+                    .map(|stage| stage.title.clone())
+                    .unwrap_or_else(|| pending.next_stage_kind.as_str().to_owned());
+                Some(PendingStageTransitionView {
+                    from_position: pending.from_position,
+                    from_kind: pending.from_kind,
+                    next_stage_position: pending.next_stage_position,
+                    next_stage_kind: pending.next_stage_kind,
+                    next_stage_title,
+                    score: pending.evaluation.total.value(),
+                    pass_score,
+                    summary: pending.evaluation.summary.clone(),
+                })
+            })
+        } else {
+            None
+        };
+        Ok(ApplicationContext {
+            view: ApplicationView {
+                application,
+                company_id: company.id,
+                job_title: job.title,
+                resume_title,
+                stages,
+                latest_score,
+                pending_transition,
+            },
+            company_name: company.name,
+            company_description: company.description,
+            job_city: job.city,
+            job_type: job.job_type,
+            job_description: job.description,
+            salary_min: job.salary_min,
+            salary_max: job.salary_max,
+            salary_months: job.salary_months,
+            pipeline: pipeline.definition,
+        })
+    }
+}
 
 #[async_trait]
-impl ApplicationStore for NoopApplicationStore {
-    async fn list_views(&self, _owner: UserId) -> Result<Vec<ApplicationView>, ApplicationError> {
-        Err(ApplicationError::NotFound)
+impl ApplicationStore for InMemoryApplicationStore {
+    async fn list_views(&self, owner: UserId) -> Result<Vec<ApplicationView>, ApplicationError> {
+        let mut owned: Vec<Application> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|app| app.user_id == owner)
+            .cloned()
+            .collect();
+        owned.sort_by(|a, b| {
+            (b.updated_at, b.id.into_uuid()).cmp(&(a.updated_at, a.id.into_uuid()))
+        });
+        let mut views = Vec::with_capacity(owned.len());
+        for app in owned {
+            views.push(self.build_context_for(owner, app).await?.view);
+        }
+        Ok(views)
     }
 
     async fn get_view(
         &self,
-        _owner: UserId,
-        _id: ApplicationId,
+        owner: UserId,
+        id: ApplicationId,
     ) -> Result<ApplicationView, ApplicationError> {
-        Err(ApplicationError::NotFound)
+        Ok(self.get_context(owner, id).await?.view)
     }
 
-    async fn list_offer_views(&self, _owner: UserId) -> Result<Vec<OfferView>, ApplicationError> {
-        Err(ApplicationError::NotFound)
+    async fn get_context(
+        &self,
+        owner: UserId,
+        id: ApplicationId,
+    ) -> Result<ApplicationContext, ApplicationError> {
+        let app = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|app| app.id == id && app.user_id == owner)
+            .cloned()
+            .ok_or(ApplicationError::NotFound)?;
+        self.build_context_for(owner, app).await
+    }
+
+    async fn list_offer_views(&self, owner: UserId) -> Result<Vec<OfferView>, ApplicationError> {
+        let apps: Vec<Application> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|app| app.user_id == owner && app.status == ApplicationStatus::Offer)
+            .cloned()
+            .collect();
+        let mut views = Vec::new();
+        for app in apps {
+            let ctx = self.build_context_for(owner, app.clone()).await?;
+            let session = self
+                .sessions
+                .load(app.session_id)
+                .await
+                .map_err(|_| ApplicationError::SessionNotFound)?;
+            let offer = session
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    SessionEventKind::StageCompleted {
+                        outcome: StageOutcome::OfferPending { offer },
+                        ..
+                    } => Some(offer.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    ApplicationError::InvalidState(
+                        "offer application has no offer terms".to_owned(),
+                    )
+                })?;
+            views.push(OfferView {
+                application_id: app.id,
+                company_id: ctx.view.company_id,
+                job_id: app.job_id,
+                job_title: ctx.view.job_title,
+                resume_id: app.resume_id,
+                resume_title: ctx.view.resume_title,
+                offer,
+                response_status: app.offer_response_status,
+            });
+        }
+        Ok(views)
     }
 
     async fn update_offer_response(
         &self,
-        _owner: UserId,
-        _id: ApplicationId,
-        _status: OfferResponseStatus,
-        _now: DateTime<Utc>,
+        owner: UserId,
+        id: ApplicationId,
+        status: OfferResponseStatus,
+        now: DateTime<Utc>,
     ) -> Result<OfferView, ApplicationError> {
-        Err(ApplicationError::NotFound)
+        {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(app) = rows.iter_mut().find(|app| {
+                app.id == id && app.user_id == owner && app.status == ApplicationStatus::Offer
+            }) else {
+                return Err(ApplicationError::NotFound);
+            };
+            app.offer_response_status = status;
+            app.updated_at = now;
+        }
+        self.list_offer_views(owner)
+            .await?
+            .into_iter()
+            .find(|view| view.application_id == id)
+            .ok_or(ApplicationError::NotFound)
     }
 
     async fn initial_stage(
         &self,
-        _owner: UserId,
-        _job_id: JobId,
+        owner: UserId,
+        job_id: JobId,
     ) -> Result<StageRef, ApplicationError> {
-        Err(ApplicationError::NotFound)
+        let data = self.catalog.data.lock().unwrap();
+        let job = data
+            .jobs
+            .iter()
+            .find(|row| {
+                row.deleted_at.is_none()
+                    && row.value.id == job_id
+                    && row.value.status == JobStatus::Open
+            })
+            .ok_or(ApplicationError::JobUnavailable)?;
+        let project = data
+            .projects
+            .iter()
+            .find(|row| row.deleted_at.is_none() && row.value.id == job.value.project_id)
+            .ok_or(ApplicationError::JobUnavailable)?;
+        let company = data
+            .companies
+            .iter()
+            .find(|row| {
+                row.deleted_at.is_none()
+                    && row.value.id == project.value.company_id
+                    && visible(&row.value, owner)
+            })
+            .ok_or(ApplicationError::JobUnavailable)?;
+        let _ = company;
+        let pipeline = data
+            .pipelines
+            .iter()
+            .find(|row| row.deleted_at.is_none() && row.value.id == job.value.pipeline_id)
+            .ok_or(ApplicationError::JobUnavailable)?;
+        let first = pipeline.value.definition.first();
+        Ok(StageRef {
+            position: first.position,
+            kind: first.kind,
+        })
     }
 
     async fn create(
         &self,
-        _owner: UserId,
-        _new: CreateApplicationRecord,
-        _initial_stage: StageRef,
-        _now: DateTime<Utc>,
+        owner: UserId,
+        new: CreateApplicationRecord,
+        initial_stage: StageRef,
+        now: DateTime<Utc>,
     ) -> Result<Application, ApplicationError> {
-        Err(ApplicationError::NotFound)
+        let expected = self.initial_stage(owner, new.job_id).await?;
+        if expected != initial_stage {
+            return Err(ApplicationError::InvalidState(
+                "initial stage changed while creating application".to_owned(),
+            ));
+        }
+        let resume_exists =
+            self.resumes.data.lock().unwrap().iter().any(|row| {
+                !row.deleted && row.resume.owner == owner && row.resume.id == new.resume_id
+            });
+        if !resume_exists {
+            return Err(ApplicationError::ResumeNotFound);
+        }
+        let session = self
+            .sessions
+            .load(new.session_id)
+            .await
+            .map_err(|_| ApplicationError::SessionNotFound)?;
+        if session.binding.application_id() != new.id {
+            return Err(ApplicationError::SessionNotFound);
+        }
+        let mut rows = self.rows.lock().unwrap();
+        if rows
+            .iter()
+            .any(|app| app.user_id == owner && app.job_id == new.job_id)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let app = Application {
+            id: new.id,
+            user_id: owner,
+            job_id: new.job_id,
+            resume_id: new.resume_id,
+            session_id: new.session_id,
+            status: ApplicationStatus::Active,
+            offer_response_status: OfferResponseStatus::Pending,
+            stage_position: u32::from(initial_stage.position),
+            created_at: now,
+            updated_at: now,
+        };
+        rows.push(app.clone());
+        Ok(app)
     }
 
     async fn update_progress(
         &self,
-        _owner: UserId,
-        _id: ApplicationId,
-        _status: ApplicationStatus,
-        _stage_position: u32,
-        _now: DateTime<Utc>,
+        owner: UserId,
+        id: ApplicationId,
+        status: ApplicationStatus,
+        stage_position: u32,
+        now: DateTime<Utc>,
     ) -> Result<Application, ApplicationError> {
-        Err(ApplicationError::NotFound)
+        let job_id = {
+            let rows = self.rows.lock().unwrap();
+            rows.iter()
+                .find(|app| app.id == id && app.user_id == owner)
+                .map(|app| app.job_id)
+                .ok_or(ApplicationError::NotFound)?
+        };
+        let stage_exists = {
+            let data = self.catalog.data.lock().unwrap();
+            data.jobs
+                .iter()
+                .find(|row| row.value.id == job_id)
+                .and_then(|job| {
+                    data.pipelines
+                        .iter()
+                        .find(|pl| pl.value.id == job.value.pipeline_id)
+                })
+                .is_some_and(|pl| {
+                    u16::try_from(stage_position)
+                        .ok()
+                        .and_then(|pos| pl.value.definition.get(pos))
+                        .is_some()
+                })
+        };
+        if !stage_exists {
+            return Err(ApplicationError::InvalidState(
+                "stage position is not present in the job pipeline".to_owned(),
+            ));
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let app = rows
+            .iter_mut()
+            .find(|app| app.id == id && app.user_id == owner)
+            .ok_or(ApplicationError::NotFound)?;
+        app.status = status;
+        app.stage_position = stage_position;
+        app.updated_at = now;
+        Ok(app.clone())
     }
 }
 
-/// 组装带内存账户服务的完整应用路由。
-pub(crate) fn app() -> Router {
+/// 组装带指定模拟模型响应序列的完整应用路由。
+pub(crate) fn app_with_llm_results(
+    results: Vec<Result<ChatResponse, crate::llm::LlmError>>,
+) -> Router {
     let service = AccountService::new(
         Arc::new(InMemoryUserStore::new()),
         Arc::new(InMemorySessionStore::new()),
         Arc::new(FakeHasher::new()),
         Arc::new(FakeClock::new()),
     );
-    let catalog = CatalogService::new(Arc::new(InMemoryCatalogStore::new()));
-    let resume = ResumeService::new(
-        Arc::new(InMemoryResumeStore::new()),
+    let catalog_store = Arc::new(InMemoryCatalogStore::new());
+    let resume_store = Arc::new(InMemoryResumeStore::new());
+    let catalog = CatalogService::new(catalog_store.clone());
+    let resume = Arc::new(ResumeService::new(
+        resume_store.clone(),
         Arc::new(InMemoryAttachmentStore::new()),
         Arc::new(StaticTextExtractor),
-    );
-    let application = ApplicationService::new(Arc::new(NoopApplicationStore));
-    let sessions = StoreSessionService::new(Arc::new(MemorySessionStore::new()));
+    ));
+    let sessions = Arc::new(StoreSessionService::new(
+        Arc::new(MemorySessionStore::new()),
+    ));
+    let application = Arc::new(ApplicationService::new(Arc::new(
+        InMemoryApplicationStore::new(catalog_store, resume_store, sessions.clone()),
+    )));
+    let agent = Arc::new(AgentLoop::new(
+        Arc::new(MockLlmClient::from_results(results)),
+        Arc::new(DefaultContextBuilder),
+        Arc::new(ToolRegistry::new()),
+        sessions.clone(),
+        LoopConfig { max_steps: 8 },
+    ));
+    let interview = Arc::new(InterviewService::new(
+        application.clone(),
+        resume.clone(),
+        sessions.clone(),
+        agent,
+    ));
     let state = AppState {
         account: Arc::new(service),
-        resume: Arc::new(resume),
+        resume,
         catalog: Arc::new(catalog),
-        application: Arc::new(application),
-        sessions: Arc::new(sessions),
+        application,
+        interview,
+        sessions,
         allowed_origins: Arc::from([ALLOWED_ORIGIN.to_owned()]),
         cookie_secure: false,
     };
     router(state)
+}
+
+/// 组装带内存账户服务的完整应用路由。
+pub(crate) fn app() -> Router {
+    app_with_llm_results(Vec::new())
 }
 
 /// JSON 请求；自动携带允许的 Origin 与 Content-Type。

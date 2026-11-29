@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use chrono::DateTime;
 
 use super::model::{
-    Application, ApplicationError, ApplicationId, ApplicationStatus, ApplicationView,
-    OfferResponseStatus, OfferView,
+    Application, ApplicationContext, ApplicationError, ApplicationId, ApplicationStatus,
+    ApplicationView, OfferResponseStatus, OfferView,
 };
 use crate::{account::model::UserId, agent::session::StageRef};
 
@@ -26,6 +26,12 @@ pub trait ApplicationStore: Send + Sync {
         owner: UserId,
         id: ApplicationId,
     ) -> Result<ApplicationView, ApplicationError>;
+
+    async fn get_context(
+        &self,
+        owner: UserId,
+        id: ApplicationId,
+    ) -> Result<ApplicationContext, ApplicationError>;
 
     async fn list_offer_views(&self, owner: UserId) -> Result<Vec<OfferView>, ApplicationError>;
 

@@ -83,24 +83,34 @@ impl Drop for CleanupGuard {
                 };
 
                 if !user_ids.is_empty()
-                    && sqlx::query("DELETE FROM users WHERE id = ANY($1::uuid[])")
-                        .bind(&user_ids)
-                        .execute(&mut *transaction)
-                        .await
-                        .is_err()
+                    && let Err(error) =
+                        sqlx::query("DELETE FROM applications WHERE user_id = ANY($1::uuid[])")
+                            .bind(&user_ids)
+                            .execute(&mut *transaction)
+                            .await
                 {
-                    eprintln!("test cleanup could not delete users");
+                    eprintln!("test cleanup could not delete applications: {error}");
                     return;
                 }
 
                 if !session_ids.is_empty()
-                    && sqlx::query("DELETE FROM sessions WHERE id = ANY($1::uuid[])")
-                        .bind(&session_ids)
+                    && let Err(error) =
+                        sqlx::query("DELETE FROM sessions WHERE id = ANY($1::uuid[])")
+                            .bind(&session_ids)
+                            .execute(&mut *transaction)
+                            .await
+                {
+                    eprintln!("test cleanup could not delete sessions: {error}");
+                    return;
+                }
+
+                if !user_ids.is_empty()
+                    && let Err(error) = sqlx::query("DELETE FROM users WHERE id = ANY($1::uuid[])")
+                        .bind(&user_ids)
                         .execute(&mut *transaction)
                         .await
-                        .is_err()
                 {
-                    eprintln!("test cleanup could not delete sessions");
+                    eprintln!("test cleanup could not delete users: {error}");
                     return;
                 }
 

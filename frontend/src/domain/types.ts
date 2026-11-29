@@ -168,6 +168,17 @@ export interface ApplicationStage {
   at?: string
 }
 
+export interface PendingStageTransition {
+  fromPosition: number
+  fromKind: StageKey
+  nextStagePosition: number
+  nextStageKind: StageKey
+  nextStageTitle: string
+  score: number
+  passScore: number
+  summary: string
+}
+
 export interface Application {
   id: string
   companyId: string
@@ -178,9 +189,11 @@ export interface Application {
   appliedAt: string
   status: ApplicationStatus
   currentStage: StageKey
+  currentStagePosition: number
   stages: ApplicationStage[]
   nextAction: string
   score?: number
+  pendingTransition?: PendingStageTransition | null
 }
 
 export type OfferStatus = 'pending' | 'accepted' | 'declined'
@@ -198,36 +211,61 @@ export interface Offer {
   status: OfferStatus
 }
 
-export interface InterviewTurn {
-  question: string
-  followUp?: string
-}
-
-export interface InterviewScript {
-  applicationId: string
-  stage: StageKey
-  interviewer: string
-  interviewerTitle: string
+export interface InterviewStageInfo {
+  position: number
+  kind: StageKey
+  title: string
+  role: string
+  minRounds: number
+  maxRounds: number
+  passScore: number
   focus: string[]
-  estimatedMinutes: number
-  turns: InterviewTurn[]
+  userRounds: number
 }
 
-export interface ResumeDimension {
+export interface InterviewMessage {
+  seq: number
+  turnId: number
+  role: 'assistant' | 'user'
+  content: string
+  at: string
+}
+
+export interface StageEvaluationDimension {
+  key: string
   label: string
+  weight: number
   score: number
   note: string
 }
 
-export interface ResumeScreening {
-  reviewer: string
-  reviewerTitle: string
-  score: number
-  verdict: string
+export interface StageOfferSummary {
+  baseSalary: number
+  months: number
+  bonus: string
+  city: string
+  issuedAt: string
+  deadline: string
+}
+
+export interface StageEvaluationReport {
+  total: number
+  passScore: number
+  passed: boolean
   summary: string
-  dimensions: ResumeDimension[]
-  highlights: string[]
-  concerns: string[]
+  dimensions: StageEvaluationDimension[]
+  offer?: StageOfferSummary
+}
+
+export interface InterviewRoom {
+  application: Application
+  stage: InterviewStageInfo
+  messages: InterviewMessage[]
+  evaluation?: StageEvaluationReport
+  pendingTransition?: PendingStageTransition
+  decision?: 'accepted' | 'declined'
+  needsOpening: boolean
+  isReview: boolean
 }
 
 export const APPLICATION_STATUS_LABELS: Record<ApplicationStatus, string> = {
@@ -258,12 +296,9 @@ export function stageIndex(stage: StageKey): number {
   return STAGE_ORDER.indexOf(stage)
 }
 
-/** 当前阶段是否由候选人操作（进行中），否则视为等待对方结果。 */
+/** 当前阶段是否由候选人操作（进行中）；包括简历初筛与 Offer 沟通阶段。 */
 export function actionableStage(application: Application): StageKey | undefined {
   if (application.status !== 'active') {
-    return undefined
-  }
-  if (application.currentStage === 'hr_screen' || application.currentStage === 'offer') {
     return undefined
   }
   return application.currentStage

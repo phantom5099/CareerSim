@@ -10,8 +10,9 @@ const props = withDefaults(
     dense?: boolean
     applicationId?: string
     activeStage?: StageKey
+    activePosition?: number
   }>(),
-  { dense: false, applicationId: undefined, activeStage: undefined },
+  { dense: false, applicationId: undefined, activeStage: undefined, activePosition: undefined },
 )
 
 const stateClass: Record<StageState, string> = {
@@ -22,7 +23,12 @@ const stateClass: Record<StageState, string> = {
 }
 
 function stageClass(stage: ApplicationStage): string {
-  if (stage.state === 'current' && stage.key === props.activeStage) {
+  const isCurrentActionable =
+    stage.state === 'current' &&
+    (props.activePosition !== undefined
+      ? stage.position === props.activePosition
+      : stage.key === props.activeStage)
+  if (isCurrentActionable) {
     return 'border-moss-bright text-moss-bright'
   }
   return stateClass[stage.state]
@@ -31,17 +37,21 @@ function stageClass(stage: ApplicationStage): string {
 function isReviewable(stage: ApplicationStage): boolean {
   return Boolean(props.applicationId) && (stage.state === 'done' || stage.state === 'failed')
 }
+
+function stageLabel(stage: ApplicationStage): string {
+  return stage.note || STAGE_LABELS[stage.key]
+}
 </script>
 
 <template>
   <ol class="flex gap-1" aria-label="招聘阶段">
-    <template v-for="(stage, index) in stages" :key="stage.key">
+    <template v-for="(stage, index) in stages" :key="stage.position">
       <RouterLink
         v-if="isReviewable(stage)"
         :to="{
           name: 'interview',
           params: { applicationId },
-          query: { review: '1', stage: stage.key },
+          query: { review: '1', position: String(stage.position) },
         }"
         class="min-w-0 flex-1 border-t-2 pt-1.5 transition hover:border-vermilion hover:text-vermilion"
         :class="stageClass(stage)"
@@ -51,7 +61,7 @@ function isReviewable(stage: ApplicationStage): boolean {
           {{ String(index + 1).padStart(2, '0') }}
         </span>
         <span class="mt-1 block truncate" :class="dense ? 'text-[0.62rem]' : 'text-xs'">
-          {{ STAGE_LABELS[stage.key] }}
+          {{ stageLabel(stage) }}
         </span>
       </RouterLink>
       <li
@@ -63,7 +73,7 @@ function isReviewable(stage: ApplicationStage): boolean {
           {{ String(index + 1).padStart(2, '0') }}
         </span>
         <span class="mt-1 block truncate" :class="dense ? 'text-[0.62rem]' : 'text-xs'">
-          {{ STAGE_LABELS[stage.key] }}
+          {{ stageLabel(stage) }}
         </span>
       </li>
     </template>

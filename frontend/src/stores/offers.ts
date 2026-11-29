@@ -18,11 +18,21 @@ export const useOffersStore = defineStore('offers', () => {
 
   function init(): Promise<void> {
     if (!initPromise) {
-      initPromise = offersApi.list().then((value) => {
-        offers.value = value
-      })
+      initPromise = offersApi
+        .list()
+        .then((value) => {
+          offers.value = value
+        })
+        .catch((error) => {
+          initPromise = null
+          throw error
+        })
     }
     return initPromise
+  }
+
+  async function refresh(): Promise<void> {
+    offers.value = await offersApi.list()
   }
 
   async function setStatus(id: string, status: OfferStatus): Promise<void> {
@@ -30,5 +40,5 @@ export const useOffersStore = defineStore('offers', () => {
     offers.value = offers.value.map((offer) => (offer.id === id ? updated : offer))
   }
 
-  return { offers, pendingCount, acceptedCount, init, setStatus }
+  return { offers, pendingCount, acceptedCount, init, refresh, setStatus }
 })
