@@ -6,8 +6,9 @@ pub mod service;
 pub mod store;
 
 pub use model::{
-    Application, ApplicationError, ApplicationId, ApplicationStageView, ApplicationStatus,
-    ApplicationView, CreateApplicationInput,
+    Application, ApplicationContext, ApplicationError, ApplicationId, ApplicationStageView,
+    ApplicationStatus, ApplicationView, CreateApplicationInput, OfferResponseStatus, OfferView,
+    PendingStageTransitionView,
 };
 pub use service::ApplicationService;
 pub use store::CreateApplicationRecord;

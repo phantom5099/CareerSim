@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
+import { ApiError } from '@/api/error'
 import CompanyMark from '@/components/CompanyMark.vue'
 import StageRail from '@/components/StageRail.vue'
 import { APPLICATION_STATUS_LABELS, actionableStage, formatDate } from '@/domain/types'
@@ -24,26 +25,36 @@ const statusTone: Record<ApplicationStatus, string> = {
   withdrawn: 'border-line text-ink-faint',
 }
 
-type ProgressFilter = 'all' | 'exam' | 'interview' | 'offer'
+type ProgressFilter = 'all' | 'hr_screen' | 'exam' | 'interview' | 'offer'
 
 const filters: { key: ProgressFilter; label: string }[] = [
   { key: 'all', label: '全部' },
+  { key: 'hr_screen', label: '简历初筛' },
   { key: 'exam', label: '待笔试' },
   { key: 'interview', label: '待面试' },
-  { key: 'offer', label: '已发 Offer' },
+  { key: 'offer', label: 'Offer' },
 ]
 
 const activeFilter = ref<ProgressFilter>('all')
+const busyDecisionId = ref<string | null>(null)
+const confirmingDeclineId = ref<string | null>(null)
+const decisionError = ref<Record<string, string>>({})
 
 function matchesFilter(application: Application, filter: ProgressFilter): boolean {
   if (filter === 'all') {
     return true
   }
   if (filter === 'offer') {
-    return application.status === 'offer'
+    return (
+      application.status === 'offer' ||
+      (application.status === 'active' && application.currentStage === 'offer')
+    )
   }
   if (application.status !== 'active') {
     return false
+  }
+  if (filter === 'hr_screen') {
+    return application.currentStage === 'hr_screen'
   }
   if (filter === 'exam') {
     return application.currentStage === 'exam'
@@ -56,7 +67,13 @@ function matchesFilter(application: Application, filter: ProgressFilter): boolea
 }
 
 const filterCounts = computed<Record<ProgressFilter, number>>(() => {
-  const counts: Record<ProgressFilter, number> = { all: 0, exam: 0, interview: 0, offer: 0 }
+  const counts: Record<ProgressFilter, number> = {
+    all: 0,
+    hr_screen: 0,
+    exam: 0,
+    interview: 0,
+    offer: 0,
+  }
   for (const filter of filters) {
     counts[filter.key] = applications.applications.filter((application) =>
       matchesFilter(application, filter.key),
@@ -93,20 +110,58 @@ const groups = computed<ApplicationGroup[]>(() => {
 })
 
 function enterLabel(application: Application): string {
+  if (application.pendingTransition) {
+    return '查看评分详情 →'
+  }
+  if (application.currentStage === 'hr_screen') {
+    return '进入简历初筛 →'
+  }
   if (application.currentStage === 'exam') {
     return '进入笔试 →'
+  }
+  if (application.currentStage === 'offer') {
+    return '进入 Offer 沟通 →'
   }
   return '进入面试 →'
 }
 
 function reviewLink(application: Application) {
-  const stage =
-    application.stages.find((item) => item.state === 'failed')?.key ??
-    application.currentStage
+  const failedStage = application.stages.find((item) => item.state === 'failed')
+  const position = failedStage ? failedStage.position : application.currentStagePosition
   return {
     name: 'interview',
     params: { applicationId: application.id },
-    query: { review: '1', stage },
+    query: { review: '1', position: String(position) },
+  }
+}
+
+async function handleAcceptNext(application: Application): Promise<void> {
+  if (busyDecisionId.value) return
+  busyDecisionId.value = application.id
+  confirmingDeclineId.value = null
+  delete decisionError.value[application.id]
+  try {
+    await applications.advanceStage(application.id)
+  } catch (error) {
+    decisionError.value[application.id] =
+      error instanceof ApiError ? error.message : '操作失败，请稍后重试'
+  } finally {
+    busyDecisionId.value = null
+  }
+}
+
+async function handleDeclineNext(application: Application): Promise<void> {
+  if (busyDecisionId.value) return
+  busyDecisionId.value = application.id
+  delete decisionError.value[application.id]
+  try {
+    await applications.declineStage(application.id)
+    confirmingDeclineId.value = null
+  } catch (error) {
+    decisionError.value[application.id] =
+      error instanceof ApiError ? error.message : '操作失败，请稍后重试'
+  } finally {
+    busyDecisionId.value = null
   }
 }
 </script>
@@ -150,7 +205,7 @@ function reviewLink(application: Application) {
           <span class="h-0.5 w-4 bg-moss-bright" aria-hidden="true" />进行中
         </span>
         <span class="flex items-center gap-1.5">
-          <span class="h-0.5 w-4 bg-vermilion" aria-hidden="true" />等待结果
+          <span class="h-0.5 w-4 bg-vermilion" aria-hidden="true" />待决定
         </span>
         <span class="flex items-center gap-1.5">
           <span class="h-0.5 w-4 bg-line-strong" aria-hidden="true" />待进行
@@ -176,102 +231,175 @@ function reviewLink(application: Application) {
         :key="group.company?.id ?? `group-${groupIndex}`"
         class="border-b border-line pt-6 pb-4"
       >
-      <header class="flex flex-wrap items-start justify-between gap-3">
-        <div class="flex min-w-0 items-start gap-3">
-          <CompanyMark
-            v-if="group.company"
-            :text="group.company.logoText"
-            :accent="group.company.accent"
-            size="sm"
-          />
-          <div class="min-w-0">
-            <RouterLink
+        <header class="flex flex-wrap items-start justify-between gap-3">
+          <div class="flex min-w-0 items-start gap-3">
+            <CompanyMark
               v-if="group.company"
-              :to="{ name: 'companyDetail', params: { id: group.company.id } }"
-              class="font-display text-2xl leading-tight transition hover:text-vermilion"
-            >
-              {{ group.company.name }}
-            </RouterLink>
-            <p v-else class="font-display text-2xl leading-tight">已移除的公司</p>
-            <p v-if="group.company" class="mt-1 text-[0.68rem] text-ink-faint">
-              {{ group.company.industry }} · {{ group.company.city }}
+              :text="group.company.logoText"
+              :accent="group.company.accent"
+              size="sm"
+            />
+            <div class="min-w-0">
+              <RouterLink
+                v-if="group.company"
+                :to="{ name: 'companyDetail', params: { id: group.company.id } }"
+                class="font-display text-2xl leading-tight transition hover:text-vermilion"
+              >
+                {{ group.company.name }}
+              </RouterLink>
+              <p v-else class="font-display text-2xl leading-tight">已移除的公司</p>
+              <p v-if="group.company" class="mt-1 text-[0.68rem] text-ink-faint">
+                {{ group.company.industry }} · {{ group.company.city }}
+              </p>
+            </div>
+          </div>
+          <span class="chip">
+            {{ group.items.filter((item) => item.status === 'active').length }} 份进行中
+          </span>
+        </header>
+
+        <div
+          v-for="application in group.items"
+          :key="application.id"
+          class="mt-4 grid gap-4 border-t border-line/70 pt-4 lg:grid-cols-[minmax(0,1fr)_16rem] lg:items-start"
+        >
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h3 class="font-display text-xl leading-tight">{{ application.jobTitle }}</h3>
+              <span class="text-[0.66rem] text-ink-faint">
+                投递于 {{ formatDate(application.appliedAt) }}
+              </span>
+              <span class="text-[0.66rem] text-ink-faint">简历 · {{ application.resumeTitle }}</span>
+              <span
+                v-if="application.score !== undefined"
+                class="font-mono text-[0.66rem] text-vermilion"
+              >
+                最近评分 {{ application.score }} / 100
+              </span>
+            </div>
+            <div class="mt-4">
+              <StageRail
+                :stages="application.stages"
+                :application-id="application.id"
+                :active-stage="application.pendingTransition ? undefined : actionableStage(application)"
+                :active-position="
+                  application.status === 'active' && !application.pendingTransition
+                    ? application.currentStagePosition
+                    : undefined
+                "
+              />
+            </div>
+            <p class="mt-3 text-[0.68rem] leading-5 text-ink-faint">
+              {{ application.nextAction }}
             </p>
           </div>
-        </div>
-        <span class="chip">
-          {{ group.items.filter((item) => item.status === 'active').length }} 份进行中
-        </span>
-      </header>
 
-      <div
-        v-for="application in group.items"
-        :key="application.id"
-        class="mt-4 grid gap-4 border-t border-line/70 pt-4 lg:grid-cols-[minmax(0,1fr)_14rem] lg:items-start"
-      >
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h3 class="font-display text-xl leading-tight">{{ application.jobTitle }}</h3>
-            <span class="text-[0.66rem] text-ink-faint">
-              投递于 {{ formatDate(application.appliedAt) }}
-            </span>
-            <span class="text-[0.66rem] text-ink-faint">简历 · {{ application.resumeTitle }}</span>
-          </div>
-          <div class="mt-4">
-            <StageRail
-              :stages="application.stages"
-              :application-id="application.id"
-              :active-stage="actionableStage(application)"
-            />
-          </div>
-          <p class="mt-3 text-[0.68rem] leading-5 text-ink-faint">
-            {{ application.nextAction }}
-          </p>
-        </div>
+          <div class="flex flex-col gap-2 border border-line p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[0.64rem] text-ink-faint">当前状态</span>
+              <span
+                class="border px-1.5 py-0.5 text-[0.6rem]"
+                :class="
+                  application.pendingTransition
+                    ? 'border-vermilion/60 text-vermilion'
+                    : statusTone[application.status]
+                "
+              >
+                {{
+                  application.pendingTransition
+                    ? '评估通过 · 待决定'
+                    : APPLICATION_STATUS_LABELS[application.status]
+                }}
+              </span>
+            </div>
 
-        <div class="flex flex-col gap-2 border border-line p-3">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[0.64rem] text-ink-faint">当前状态</span>
-            <span
-              class="border px-1.5 py-0.5 text-[0.6rem]"
-              :class="statusTone[application.status]"
+            <div
+              v-if="application.status === 'active' && application.pendingTransition"
+              class="space-y-2"
             >
-              {{ APPLICATION_STATUS_LABELS[application.status] }}
-            </span>
-          </div>
+              <p class="text-[0.64rem] leading-4 text-ink-soft">
+                得分 {{ application.pendingTransition.score }} / 100（通过线
+                {{ application.pendingTransition.passScore }}），下一流程：{{
+                  application.pendingTransition.nextStageTitle
+                }}
+              </p>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  class="btn-solid py-1.5 text-[0.68rem]"
+                  :disabled="busyDecisionId === application.id"
+                  @click="handleAcceptNext(application)"
+                >
+                  {{
+                    busyDecisionId === application.id
+                      ? '处理中…'
+                      : `接受进入${application.pendingTransition.nextStageTitle}`
+                  }}
+                </button>
+                <button
+                  v-if="confirmingDeclineId !== application.id"
+                  type="button"
+                  class="btn-line py-1.5 text-[0.68rem]"
+                  :disabled="busyDecisionId === application.id"
+                  @click="confirmingDeclineId = application.id"
+                >
+                  拒绝下一流程
+                </button>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="border border-vermilion px-2.5 py-1.5 text-[0.68rem] text-vermilion transition hover:bg-vermilion hover:text-paper-light"
+                    :disabled="busyDecisionId === application.id"
+                    @click="handleDeclineNext(application)"
+                  >
+                    确认拒绝
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-line py-1.5 text-[0.68rem]"
+                    :disabled="busyDecisionId === application.id"
+                    @click="confirmingDeclineId = null"
+                  >
+                    取消
+                  </button>
+                </template>
+              </div>
+              <RouterLink
+                :to="{ name: 'interview', params: { applicationId: application.id } }"
+                class="inline-block text-[0.64rem] text-ink-soft underline-offset-4 transition hover:text-vermilion hover:underline"
+              >
+                查看完整评分与对话 →
+              </RouterLink>
+              <p v-if="decisionError[application.id]" class="text-[0.64rem] text-vermilion">
+                {{ decisionError[application.id] }}
+              </p>
+            </div>
 
-          <div class="flex flex-wrap gap-1.5">
-            <RouterLink
-              v-if="application.status === 'offer'"
-              :to="{ name: 'offers' }"
-              class="btn-solid py-1.5 text-[0.68rem]"
-            >
-              查看 Offer →
-            </RouterLink>
-            <RouterLink
-              v-else-if="
-                application.status === 'active' && application.currentStage !== 'hr_screen'
-              "
-              :to="{ name: 'interview', params: { applicationId: application.id } }"
-              class="btn-solid py-1.5 text-[0.68rem]"
-            >
-              {{ enterLabel(application) }}
-            </RouterLink>
-            <RouterLink
-              v-else-if="application.status === 'rejected'"
-              :to="reviewLink(application)"
-              class="btn-line py-1.5 text-[0.68rem]"
-            >
-              查看复盘
-            </RouterLink>
-            <span
-              v-else-if="application.status === 'active'"
-              class="border border-line px-2 py-1 text-[0.62rem] text-ink-faint"
-            >
-              {{ application.currentStage === 'hr_screen' ? '等待初筛结果' : '等待面试安排' }}
-            </span>
+            <div v-else class="flex flex-wrap gap-1.5">
+              <RouterLink
+                v-if="application.status === 'offer'"
+                :to="{ name: 'offers' }"
+                class="btn-solid py-1.5 text-[0.68rem]"
+              >
+                查看 Offer →
+              </RouterLink>
+              <RouterLink
+                v-else-if="application.status === 'active'"
+                :to="{ name: 'interview', params: { applicationId: application.id } }"
+                class="btn-solid py-1.5 text-[0.68rem]"
+              >
+                {{ enterLabel(application) }}
+              </RouterLink>
+              <RouterLink
+                v-else-if="application.status === 'rejected' || application.status === 'withdrawn'"
+                :to="reviewLink(application)"
+                class="btn-line py-1.5 text-[0.68rem]"
+              >
+                查看复盘
+              </RouterLink>
+            </div>
           </div>
         </div>
-      </div>
       </section>
     </template>
   </div>

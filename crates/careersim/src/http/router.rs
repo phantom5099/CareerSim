@@ -24,7 +24,7 @@ use super::{
 use crate::{
     account::service::AccountService, agent::session::StoreSessionService,
     application::service::ApplicationService, catalog::service::CatalogService,
-    resume::service::ResumeService,
+    interview::InterviewService, resume::service::ResumeService,
 };
 
 #[derive(Clone)]
@@ -34,6 +34,7 @@ pub struct AppState {
     /// 公司模板目录服务（plan/01 §4.3）。
     pub catalog: Arc<CatalogService>,
     pub application: Arc<ApplicationService>,
+    pub interview: Arc<InterviewService>,
     pub sessions: Arc<StoreSessionService>,
     /// 非 GET/HEAD/OPTIONS 请求的允许 Origin 列表（plan/01 §7.2）。
     pub allowed_origins: Arc<[String]>,

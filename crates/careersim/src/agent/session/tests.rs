@@ -259,11 +259,34 @@ async fn complete_stage_writes_batch_in_order_and_advances() {
         ]
     );
 
-    // Advance 后当前阶段推进，行缓存同步为下一阶段位置。
+    // 评估通过后先停留在当前阶段并记录待决策转移；候选人接受后才推进阶段。
+    assert_eq!(session.current_stage.position, 0);
+    assert!(session.stage_completed);
+    let pending = session
+        .pending_transition
+        .as_ref()
+        .expect("pending transition should be recorded");
+    assert_eq!(pending.next_stage_position, 1);
+    assert_eq!(pending.next_stage_kind, StageKind::Exam);
+
+    sessions
+        .decide_stage_transition(
+            &mut session,
+            StageTransitionDecision::Accepted {
+                next_stage_position: 1,
+                next_stage_kind: StageKind::Exam,
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(session.current_stage.position, 1);
+    assert!(!session.stage_completed);
+    assert!(session.pending_transition.is_none());
     let loaded = sessions.load(session.id).await.unwrap();
     assert_eq!(loaded.current_stage.position, 1);
     assert_eq!(loaded.current_stage.kind, StageKind::Exam);
+    assert!(!loaded.stage_completed);
+    assert!(loaded.pending_transition.is_none());
 
     // 控制动作的工具结果为 ok。
     let tool_result = session
@@ -379,7 +402,7 @@ async fn round_counters_span_stage_boundaries() {
     assert_eq!(assistant_count_in_stage(&session), 2);
     assert_eq!(user_round_in_stage(&session), 2);
 
-    // 阶段完成后计数归零。
+    // 阶段评估完成后先处于待决策状态，接受进入下一阶段后计数归零。
     sessions
         .complete_stage(
             &mut session,
@@ -400,6 +423,16 @@ async fn round_counters_span_stage_boundaries() {
                     next_stage_position: position_for_test("exam"),
                     next_stage_kind: StageKind::Exam,
                 },
+            },
+        )
+        .await
+        .unwrap();
+    sessions
+        .decide_stage_transition(
+            &mut session,
+            StageTransitionDecision::Accepted {
+                next_stage_position: position_for_test("exam"),
+                next_stage_kind: StageKind::Exam,
             },
         )
         .await

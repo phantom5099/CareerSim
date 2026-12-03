@@ -149,7 +149,7 @@ async fn projects_only_current_stage_with_round_notes() {
         .await
         .unwrap();
 
-    // 完成阶段并推进到 offer。
+    // 完成阶段并由候选人接受推进到 offer。
     sessions
         .append(
             &mut session,
@@ -168,6 +168,16 @@ async fn projects_only_current_stage_with_round_notes() {
                     next_stage_kind: StageKind::Offer,
                 },
             }],
+        )
+        .await
+        .unwrap();
+    sessions
+        .decide_stage_transition(
+            &mut session,
+            crate::agent::StageTransitionDecision::Accepted {
+                next_stage_position: position_for_test("offer"),
+                next_stage_kind: StageKind::Offer,
+            },
         )
         .await
         .unwrap();
@@ -344,6 +354,7 @@ async fn tiny_budget_returns_budget_too_small() {
             &[],
             BuildOptions {
                 max_prompt_tokens: Some(1),
+                ..BuildOptions::default()
             },
         )
         .await;
@@ -389,6 +400,7 @@ async fn budget_truncates_briefs_but_keeps_conversation() {
             &[],
             BuildOptions {
                 max_prompt_tokens: Some(512 + 2600),
+                ..BuildOptions::default()
             },
         )
         .await

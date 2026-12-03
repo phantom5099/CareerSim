@@ -188,7 +188,17 @@ async fn append_allocates_seq_and_advances_stage() {
     );
 
     let loaded = sessions.load(session.id).await.unwrap();
-    assert_eq!(loaded.current_stage, stage_ref("exam", StageKind::Exam));
+    assert_eq!(
+        loaded.current_stage,
+        stage_ref("hr_screen", StageKind::HrScreen)
+    );
+    assert!(loaded.stage_completed);
+    let pending = loaded
+        .pending_transition
+        .as_ref()
+        .expect("advance outcome should wait for candidate decision");
+    assert_eq!(pending.next_stage_position, position_for_test("exam"));
+    assert_eq!(pending.next_stage_kind, StageKind::Exam);
     assert_eq!(loaded.last_seq, 7);
     assert_eq!(loaded.last_turn_id, TurnId(2));
     assert_eq!(loaded.events.len(), 8);
@@ -212,8 +222,22 @@ async fn append_allocates_seq_and_advances_stage() {
         .unwrap_err();
     assert!(matches!(conflict, SessionError::Conflict));
 
+    sessions
+        .decide_stage_transition(
+            &mut session,
+            careersim::agent::StageTransitionDecision::Accepted {
+                next_stage_position: position_for_test("exam"),
+                next_stage_kind: StageKind::Exam,
+            },
+        )
+        .await
+        .unwrap();
+
     let loaded = sessions.load(session.id).await.unwrap();
     assert_eq!(loaded.current_stage, stage_ref("exam", StageKind::Exam));
+    assert!(!loaded.stage_completed);
+    assert!(loaded.pending_transition.is_none());
+    assert_eq!(loaded.last_seq, 8);
 
     sessions.delete(session.id).await.unwrap();
 }

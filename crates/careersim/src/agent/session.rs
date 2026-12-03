@@ -115,6 +115,27 @@ pub struct StageRef {
     pub kind: StageKind,
 }
 
+/// 候选人对“评估通过后的下一阶段”做出的决定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StageTransitionDecision {
+    Accepted {
+        next_stage_position: StagePosition,
+        next_stage_kind: StageKind,
+    },
+    Declined,
+}
+
+/// 当前阶段已评估通过且存在下一阶段、等待候选人接受或拒绝的待决状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStageTransition {
+    pub from_position: StagePosition,
+    pub from_kind: StageKind,
+    pub next_stage_position: StagePosition,
+    pub next_stage_kind: StageKind,
+    pub evaluation: StageEvaluation,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub v: u32,
@@ -172,6 +193,14 @@ pub enum SessionEventKind {
         /// 转移结果。
         outcome: StageOutcome,
     },
+    StageTransitionDecided {
+        /// 做出决策时所处的已通过阶段位置。
+        stage_position: StagePosition,
+        /// 做出决策时所处的已通过阶段类型。
+        stage_kind: StageKind,
+        /// 候选人选择接受进入下一阶段，或拒绝后续流程。
+        decision: StageTransitionDecision,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +228,9 @@ pub enum TurnEndReason {
 
 pub(crate) fn event_turn_id(kind: &SessionEventKind) -> Option<TurnId> {
     match kind {
-        SessionEventKind::SessionMeta { .. } => None,
+        SessionEventKind::SessionMeta { .. } | SessionEventKind::StageTransitionDecided { .. } => {
+            None
+        }
         SessionEventKind::TurnStarted { turn_id }
         | SessionEventKind::UserMessage { turn_id, .. }
         | SessionEventKind::AssistantMessage { turn_id, .. }
@@ -213,8 +244,12 @@ pub(crate) fn event_turn_id(kind: &SessionEventKind) -> Option<TurnId> {
 pub struct Session {
     pub id: SessionId,
     pub binding: SessionBinding,
-    /// 事件折叠出的最近阶段历史；当前流程位置由 Application 读取流程模板决定。
+    /// 事件折叠出的当前阶段；阶段切换仅由候选人接受下一流程的决策驱动。
     pub current_stage: StageRef,
+    /// 当前阶段是否已写入 `StageCompleted` 终态。
+    pub stage_completed: bool,
+    /// 当前阶段评估通过后等待候选人接受/拒绝的下一阶段信息。
+    pub pending_transition: Option<PendingStageTransition>,
     pub events: Vec<SessionEvent>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -249,19 +284,51 @@ impl Session {
         (started && !ended).then_some(self.last_turn_id)
     }
 
-    /// 把已落库的事件折叠进内存视图；阶段推进只由 `Advance` 驱动。
+    /// 把已落库的事件折叠进内存视图；阶段推进只由候选人接受决策驱动。
     pub(crate) fn absorb(&mut self, events: &[SessionEvent]) {
         for event in events {
-            if let SessionEventKind::StageCompleted { outcome, .. } = &event.kind
-                && let StageOutcome::Advance {
-                    next_stage_position,
-                    next_stage_kind,
-                } = outcome
-            {
-                self.current_stage = StageRef {
-                    position: *next_stage_position,
-                    kind: *next_stage_kind,
-                };
+            match &event.kind {
+                SessionEventKind::StageCompleted {
+                    stage_position,
+                    stage_kind,
+                    evaluation,
+                    outcome,
+                    ..
+                } => {
+                    self.stage_completed = true;
+                    self.pending_transition = match outcome {
+                        StageOutcome::Advance {
+                            next_stage_position,
+                            next_stage_kind,
+                        } => Some(PendingStageTransition {
+                            from_position: *stage_position,
+                            from_kind: *stage_kind,
+                            next_stage_position: *next_stage_position,
+                            next_stage_kind: *next_stage_kind,
+                            evaluation: evaluation.clone(),
+                        }),
+                        StageOutcome::OfferPending { .. } | StageOutcome::Rejected => None,
+                    };
+                }
+                SessionEventKind::StageTransitionDecided { decision, .. } => {
+                    self.pending_transition = None;
+                    match decision {
+                        StageTransitionDecision::Accepted {
+                            next_stage_position,
+                            next_stage_kind,
+                        } => {
+                            self.current_stage = StageRef {
+                                position: *next_stage_position,
+                                kind: *next_stage_kind,
+                            };
+                            self.stage_completed = false;
+                        }
+                        StageTransitionDecision::Declined => {
+                            self.stage_completed = true;
+                        }
+                    }
+                }
+                _ => {}
             }
             if let Some(turn_id) = event_turn_id(&event.kind) {
                 self.last_turn_id = self.last_turn_id.max(turn_id);
@@ -362,18 +429,27 @@ impl From<StoreError> for SessionError {
 /// 单个事件 payload 的大小上限（plan/02 §10.1 第 5 条）。
 const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// 校验一个追加批次；返回 `StageCompleted` 推进后的阶段。
-fn validate_batch(
-    current: &StageRef,
-    events: &[SessionEventKind],
-) -> Result<Option<StageRef>, SessionError> {
-    let mut next = None;
+/// 校验一个追加批次是否满足事件顺序、阶段归属与待决推进约束。
+fn validate_batch(session: &Session, events: &[SessionEventKind]) -> Result<(), SessionError> {
+    let current = &session.current_stage;
+    let stage_completed = session.stage_completed;
+    let pending_next = session.pending_transition.as_ref().map(|pending| StageRef {
+        position: pending.next_stage_position,
+        kind: pending.next_stage_kind,
+    });
     for (index, event) in events.iter().enumerate() {
         match event {
             SessionEventKind::SessionMeta { .. } => {
                 return Err(SessionError::InvalidEvent(
                     "session_meta is only written by create".to_owned(),
                 ));
+            }
+            SessionEventKind::TurnStarted { .. } => {
+                if stage_completed {
+                    return Err(SessionError::InvalidEvent(
+                        "cannot start a turn after stage is completed".to_owned(),
+                    ));
+                }
             }
             SessionEventKind::StageCompleted {
                 stage_position,
@@ -384,6 +460,11 @@ fn validate_batch(
                 if index + 1 != events.len() {
                     return Err(SessionError::InvalidEvent(
                         "stage_completed must be the last event".to_owned(),
+                    ));
+                }
+                if stage_completed {
+                    return Err(SessionError::InvalidEvent(
+                        "current stage is already completed".to_owned(),
                     ));
                 }
                 if stage_position != &current.position {
@@ -398,29 +479,54 @@ fn validate_batch(
                         current.kind
                     )));
                 }
-                match outcome {
-                    StageOutcome::Advance {
-                        next_stage_position,
-                        next_stage_kind,
-                    } => {
-                        if next_stage_position == &current.position {
-                            return Err(SessionError::InvalidEvent(
-                                "advance next_stage_position must differ from the current stage"
-                                    .to_owned(),
-                            ));
-                        }
-                        next = Some(StageRef {
-                            position: *next_stage_position,
-                            kind: *next_stage_kind,
-                        });
-                    }
-                    StageOutcome::OfferPending { .. } | StageOutcome::Rejected => {}
+                if let StageOutcome::Advance {
+                    next_stage_position,
+                    ..
+                } = outcome
+                    && next_stage_position == &current.position
+                {
+                    return Err(SessionError::InvalidEvent(
+                        "advance next_stage_position must differ from the current stage".to_owned(),
+                    ));
+                }
+            }
+            SessionEventKind::StageTransitionDecided {
+                stage_position,
+                stage_kind,
+                decision,
+            } => {
+                if index + 1 != events.len() {
+                    return Err(SessionError::InvalidEvent(
+                        "stage_transition_decided must be the last event".to_owned(),
+                    ));
+                }
+                let Some(expected_next) = &pending_next else {
+                    return Err(SessionError::InvalidEvent(
+                        "no pending stage transition to decide".to_owned(),
+                    ));
+                };
+                if stage_position != &current.position || stage_kind != &current.kind {
+                    return Err(SessionError::InvalidEvent(format!(
+                        "stage_transition_decided for {stage_position}:{stage_kind:?} but current stage is {}:{:?}",
+                        current.position, current.kind
+                    )));
+                }
+                if let StageTransitionDecision::Accepted {
+                    next_stage_position,
+                    next_stage_kind,
+                } = decision
+                    && (*next_stage_position != expected_next.position
+                        || *next_stage_kind != expected_next.kind)
+                {
+                    return Err(SessionError::InvalidEvent(
+                        "accepted stage transition does not match pending stage".to_owned(),
+                    ));
                 }
             }
             _ => {}
         }
     }
-    Ok(next)
+    Ok(())
 }
 
 fn max_turn_id(events: &[SessionEventKind]) -> Option<TurnId> {
@@ -502,6 +608,8 @@ fn fold_session(
         }
     };
 
+    let mut stage_completed = false;
+    let mut pending_transition: Option<PendingStageTransition> = None;
     let mut max_turn = TurnId(0);
     let mut previous_seq = None;
     for event in &events {
@@ -515,29 +623,81 @@ fn fold_session(
         }
         previous_seq = Some(event.seq);
 
-        if let SessionEventKind::StageCompleted {
-            stage_position,
-            stage_kind,
-            outcome,
-            ..
-        } = &event.kind
-        {
-            if *stage_position != current_stage.position || *stage_kind != current_stage.kind {
-                return Err(SessionError::Corrupt(format!(
-                    "stage_completed for {stage_position} while the log is at {}",
-                    current_stage.position
-                )));
-            }
-            if let StageOutcome::Advance {
-                next_stage_position,
-                next_stage_kind,
-            } = outcome
-            {
-                current_stage = StageRef {
-                    position: *next_stage_position,
-                    kind: *next_stage_kind,
+        match &event.kind {
+            SessionEventKind::StageCompleted {
+                stage_position,
+                stage_kind,
+                evaluation,
+                outcome,
+                ..
+            } => {
+                if stage_completed {
+                    return Err(SessionError::Corrupt(format!(
+                        "duplicate stage_completed for {stage_position}"
+                    )));
+                }
+                if *stage_position != current_stage.position || *stage_kind != current_stage.kind {
+                    return Err(SessionError::Corrupt(format!(
+                        "stage_completed for {stage_position} while the log is at {}",
+                        current_stage.position
+                    )));
+                }
+                stage_completed = true;
+                pending_transition = match outcome {
+                    StageOutcome::Advance {
+                        next_stage_position,
+                        next_stage_kind,
+                    } => Some(PendingStageTransition {
+                        from_position: *stage_position,
+                        from_kind: *stage_kind,
+                        next_stage_position: *next_stage_position,
+                        next_stage_kind: *next_stage_kind,
+                        evaluation: evaluation.clone(),
+                    }),
+                    StageOutcome::OfferPending { .. } | StageOutcome::Rejected => None,
                 };
             }
+            SessionEventKind::StageTransitionDecided {
+                stage_position,
+                stage_kind,
+                decision,
+            } => {
+                let Some(pending) = pending_transition.take() else {
+                    return Err(SessionError::Corrupt(
+                        "stage_transition_decided without a pending transition".to_owned(),
+                    ));
+                };
+                if *stage_position != current_stage.position || *stage_kind != current_stage.kind {
+                    return Err(SessionError::Corrupt(format!(
+                        "stage_transition_decided for {stage_position} while the log is at {}",
+                        current_stage.position
+                    )));
+                }
+                match decision {
+                    StageTransitionDecision::Accepted {
+                        next_stage_position,
+                        next_stage_kind,
+                    } => {
+                        if *next_stage_position != pending.next_stage_position
+                            || *next_stage_kind != pending.next_stage_kind
+                        {
+                            return Err(SessionError::Corrupt(
+                                "stage_transition_decided accepted stage does not match pending"
+                                    .to_owned(),
+                            ));
+                        }
+                        current_stage = StageRef {
+                            position: *next_stage_position,
+                            kind: *next_stage_kind,
+                        };
+                        stage_completed = false;
+                    }
+                    StageTransitionDecision::Declined => {
+                        stage_completed = true;
+                    }
+                }
+            }
+            _ => {}
         }
         if let Some(turn_id) = event_turn_id(&event.kind) {
             max_turn = max_turn.max(turn_id);
@@ -562,6 +722,8 @@ fn fold_session(
         id,
         binding,
         current_stage,
+        stage_completed,
+        pending_transition,
         events,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -570,31 +732,75 @@ fn fold_session(
     })
 }
 
-/// 最后一个 `StageCompleted` 之后的事件起点；当前阶段的事件区间起点。
+/// 最后一个已接受的阶段切换决策之后的事件起点；当前阶段的事件区间起点。
 pub(crate) fn stage_started_at(session: &Session) -> usize {
     session
         .events
         .iter()
-        .rposition(|event| matches!(event.kind, SessionEventKind::StageCompleted { .. }))
+        .rposition(|event| {
+            matches!(
+                event.kind,
+                SessionEventKind::StageTransitionDecided {
+                    decision: StageTransitionDecision::Accepted { .. },
+                    ..
+                }
+            )
+        })
         .map_or(0, |index| index + 1)
 }
 
-/// 当前阶段内的助手消息数；`max_rounds` 与评估轮触发依据。
+/// 当前阶段内面向候选人的有效助手回复数（不含工具调用中间步和空回复）；`max_rounds` 与评估轮触发依据。
 pub(crate) fn assistant_count_in_stage(session: &Session) -> usize {
     let start = stage_started_at(session);
     session.events[start..]
         .iter()
-        .filter(|event| matches!(event.kind, SessionEventKind::AssistantMessage { .. }))
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                SessionEventKind::AssistantMessage {
+                    content,
+                    tool_calls,
+                    ..
+                } if tool_calls.is_empty() && !content.trim().is_empty()
+            )
+        })
         .count()
 }
 
-/// 当前阶段内的用户消息数（对话轮次）；`min_rounds` 校验与轮次注一致。
+/// 当前阶段内的候选人消息数（不含系统开场引导）；`min_rounds` 校验与轮次注一致。
 pub(crate) fn user_round_in_stage(session: &Session) -> usize {
     let start = stage_started_at(session);
     session.events[start..]
         .iter()
-        .filter(|event| matches!(event.kind, SessionEventKind::UserMessage { .. }))
+        .filter(|event| {
+            matches!(
+                event.kind,
+                SessionEventKind::UserMessage {
+                    source: UserMessageSource::User,
+                    ..
+                }
+            )
+        })
         .count()
+}
+
+/// 当前阶段是否已经产出开场提问或已有候选人消息。
+pub(crate) fn has_opening_in_stage(session: &Session) -> bool {
+    let start = stage_started_at(session);
+    session.events[start..]
+        .iter()
+        .any(|event| match &event.kind {
+            SessionEventKind::AssistantMessage {
+                content,
+                tool_calls,
+                ..
+            } => tool_calls.is_empty() && !content.trim().is_empty(),
+            SessionEventKind::UserMessage {
+                source: UserMessageSource::User,
+                ..
+            } => true,
+            _ => false,
+        })
 }
 
 /// 会话事件的持久化入口。
@@ -635,6 +841,13 @@ pub trait SessionService: Send + Sync {
         content: String,
     ) -> Result<(), SessionError>;
 
+    async fn record_system_message(
+        &self,
+        session: &mut Session,
+        turn_id: TurnId,
+        content: String,
+    ) -> Result<(), SessionError>;
+
     async fn record_assistant_message(
         &self,
         session: &mut Session,
@@ -667,6 +880,13 @@ pub trait SessionService: Send + Sync {
         session: &mut Session,
         batch: CompleteStageBatch,
     ) -> Result<StageCompletion, SessionError>;
+
+    /// 记录候选人对“已通过阶段进入下一流程”的接受或拒绝决策。
+    async fn decide_stage_transition(
+        &self,
+        session: &mut Session,
+        decision: StageTransitionDecision,
+    ) -> Result<(), SessionError>;
 }
 
 /// 基于 `SessionStore` 的会话服务实现。
@@ -783,7 +1003,7 @@ impl SessionService for StoreSessionService {
             return Ok(());
         }
 
-        validate_batch(&session.current_stage, events)?;
+        validate_batch(session, events)?;
         let last_turn_id = max_turn_id(events).map_or(0, |turn_id| turn_id.0);
         let mut payloads = Vec::with_capacity(events.len());
         for event in events {
@@ -855,6 +1075,29 @@ impl SessionService for StoreSessionService {
                 turn_id,
                 content,
                 source: UserMessageSource::User,
+            }],
+        )
+        .await
+    }
+
+    #[instrument(
+        name = "session.record_system_message",
+        level = "debug",
+        skip(self, session, content),
+        fields(session_id = %session.id, turn_id = turn_id.0)
+    )]
+    async fn record_system_message(
+        &self,
+        session: &mut Session,
+        turn_id: TurnId,
+        content: String,
+    ) -> Result<(), SessionError> {
+        self.append(
+            session,
+            &[SessionEventKind::UserMessage {
+                turn_id,
+                content,
+                source: UserMessageSource::System,
             }],
         )
         .await
@@ -989,6 +1232,30 @@ impl SessionService for StoreSessionService {
             record,
             outcome,
         })
+    }
+
+    #[instrument(
+        name = "session.decide_stage_transition",
+        level = "debug",
+        skip(self, session, decision),
+        fields(session_id = %session.id, stage = %session.current_stage.position)
+    )]
+    async fn decide_stage_transition(
+        &self,
+        session: &mut Session,
+        decision: StageTransitionDecision,
+    ) -> Result<(), SessionError> {
+        let stage_position = session.current_stage.position;
+        let stage_kind = session.current_stage.kind;
+        self.append(
+            session,
+            &[SessionEventKind::StageTransitionDecided {
+                stage_position,
+                stage_kind,
+                decision,
+            }],
+        )
+        .await
     }
 }
 

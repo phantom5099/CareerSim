@@ -1,154 +1,250 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
+import { ApiError } from '@/api/error'
 import { interviewsApi } from '@/api/endpoints/interviews'
-import type { InterviewSession } from '@/api/endpoints/interviews'
 import CompanyMark from '@/components/CompanyMark.vue'
 import StageRail from '@/components/StageRail.vue'
-import { STAGE_LABELS, STAGE_ORDER } from '@/domain/types'
-import type { StageKey } from '@/domain/types'
+import { STAGE_LABELS } from '@/domain/types'
+import type { InterviewRoom } from '@/domain/types'
 import { useApplicationsStore } from '@/stores/applications'
 import { useCompanyCatalogStore } from '@/stores/companyCatalog'
+import { useOffersStore } from '@/stores/offers'
+
+const ROLE_LABELS: Record<string, { name: string; title: string }> = {
+  hr_screener: { name: '简历初筛官', title: '招聘团队 · 简历初筛' },
+  exam_author: { name: '笔试命题官', title: '技术评测 · 在线笔试' },
+  tech_interviewer: { name: '技术面试官', title: '研发团队 · 技术评估' },
+  hiring_manager: { name: '用人经理', title: '业务负责人 · 主管面' },
+  hrbp: { name: 'HRBP', title: '组织与人才 · HRBP 面' },
+  offer_negotiator: { name: 'Offer 沟通负责人', title: '薪酬与录用 · Offer 沟通' },
+}
 
 const route = useRoute()
 const router = useRouter()
 const applications = useApplicationsStore()
 const catalog = useCompanyCatalogStore()
+const offers = useOffersStore()
 
 const applicationId = computed(() => String(route.params.applicationId ?? ''))
-const application = computed(() => applications.byId(applicationId.value))
+const requestedPosition = computed<number | undefined>(() => {
+  const raw = route.query.position
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return undefined
+  }
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined
+})
+const reviewRequested = computed(() => route.query.review === '1')
+
+const room = ref<InterviewRoom | null>(null)
+const loadingRoom = ref(false)
+const startingStage = ref(false)
+const submittingTurn = ref(false)
+const deciding = ref(false)
+const confirmingDecline = ref(false)
+const loadError = ref<string | null>(null)
+const actionError = ref<string | null>(null)
+const draftAnswer = ref('')
+let loadToken = 0
+
+const application = computed(() => room.value?.application ?? applications.byId(applicationId.value))
 const company = computed(() =>
   application.value ? catalog.findCompany(application.value.companyId) : undefined,
 )
-const requestedStage = computed<StageKey | undefined>(() => {
-  const value = route.query.stage
-  if (typeof value !== 'string') {
-    return undefined
-  }
-  return (STAGE_ORDER as readonly string[]).includes(value) ? (value as StageKey) : undefined
+const stageInfo = computed(() => room.value?.stage)
+const evaluation = computed(() => room.value?.evaluation)
+const pendingTransition = computed(() => room.value?.pendingTransition)
+const messages = computed(() => room.value?.messages ?? [])
+const isReview = computed(() => Boolean(reviewRequested.value || room.value?.isReview))
+const roleMeta = computed(() => {
+  const role = stageInfo.value?.role ?? ''
+  return ROLE_LABELS[role] ?? { name: '面试官', title: stageInfo.value?.title ?? '招聘流程' }
 })
-const stage = computed<StageKey | undefined>(
-  () => requestedStage.value ?? application.value?.currentStage,
-)
-const session = ref<InterviewSession | null>(null)
-const loadingSession = ref(false)
-let loadToken = 0
 
-watch(
-  [application, stage, company],
-  async ([currentApplication, currentStage, currentCompany]) => {
-    const token = ++loadToken
-    if (!currentApplication || !currentStage) {
-      session.value = null
-      loadingSession.value = false
-      return
-    }
-    loadingSession.value = true
-    const result = await interviewsApi.load(currentApplication, currentStage, currentCompany)
-    if (token !== loadToken) {
-      return
-    }
-    session.value = result
-    loadingSession.value = false
-  },
-  { immediate: true },
-)
-
-const script = computed(() => session.value?.script)
-const screening = computed(() => session.value?.screening)
-
-const answers = ref<string[]>([])
-const step = ref(0)
-const finished = ref(false)
-const elapsed = ref('00:00')
-const startedAt = ref(Date.now())
-let timer: number | undefined
-
-const reviewRequested = computed(() => route.query.review === '1')
-const isReview = computed(
+const canInput = computed(
   () =>
-    reviewRequested.value ||
-    application.value?.status === 'rejected' ||
-    application.value?.status === 'withdrawn',
+    Boolean(room.value) &&
+    !isReview.value &&
+    !evaluation.value &&
+    !startingStage.value &&
+    room.value?.application.status === 'active',
 )
-
-const turns = computed(() => script.value?.turns ?? [])
-const visibleTurns = computed(() =>
-  isReview.value || finished.value ? turns.value : turns.value.slice(0, step.value + 1),
+const canSubmit = computed(
+  () => canInput.value && !submittingTurn.value && draftAnswer.value.trim().length > 0,
 )
-const currentAnswer = computed({
-  get: () => answers.value[step.value] ?? '',
-  set: (value: string) => {
-    answers.value = answers.value.map((item, index) => (index === step.value ? value : item))
-  },
-})
-const answeredCount = computed(() => answers.value.filter((item) => item.trim().length > 0).length)
-const canSubmit = computed(() => currentAnswer.value.trim().length >= 8)
-const progress = computed(() => {
-  if (!turns.value.length) {
+const progressPercent = computed(() => {
+  const stage = stageInfo.value
+  if (!stage || stage.maxRounds <= 0) {
     return 0
   }
-  const reached = finished.value ? turns.value.length : step.value
-  return Math.round((reached / turns.value.length) * 100)
-})
-const score = computed(() => {
-  const lengths = answers.value
-    .filter((answer) => answer.trim().length > 0)
-    .map((answer) => answer.trim().length)
-  if (!lengths.length) {
-    return 0
+  if (evaluation.value) {
+    return 100
   }
-  const average = lengths.reduce((sum, length) => sum + length, 0) / lengths.length
-  return Math.min(96, 68 + Math.round(average / 6))
+  return Math.min(100, Math.round((stage.userRounds / stage.maxRounds) * 100))
 })
 
-watch(
-  script,
-  (value) => {
-    answers.value = value ? value.turns.map(() => '') : []
-    step.value = 0
-    finished.value = false
-    startedAt.value = Date.now()
-    elapsed.value = '00:00'
-  },
-  { immediate: true },
-)
-
-function formatElapsed(seconds: number): string {
-  const minutes = Math.floor(seconds / 60)
-  const rest = seconds % 60
-  return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
+function applyRoom(next: InterviewRoom): void {
+  room.value = next
+  applications.syncApplication(next.application)
+  if (next.application.status === 'offer') {
+    void offers.refresh().catch(() => {})
+  }
 }
 
-onMounted(() => {
-  timer = window.setInterval(() => {
-    elapsed.value = formatElapsed(Math.floor((Date.now() - startedAt.value) / 1000))
-  }, 1000)
-})
-
-onBeforeUnmount(() => {
-  if (timer !== undefined) {
-    window.clearInterval(timer)
-  }
-})
-
-function submit() {
-  if (!canSubmit.value || isReview.value) {
+async function loadRoom(): Promise<void> {
+  const token = ++loadToken
+  const id = applicationId.value
+  if (!id) {
+    room.value = null
     return
   }
-  if (step.value >= turns.value.length - 1) {
-    finished.value = true
-    return
+  loadingRoom.value = true
+  startingStage.value = false
+  submittingTurn.value = false
+  deciding.value = false
+  loadError.value = null
+  actionError.value = null
+  confirmingDecline.value = false
+
+  try {
+    const loaded = await interviewsApi.load(id, requestedPosition.value)
+    if (token !== loadToken) return
+    applyRoom(loaded)
+
+    if (loaded.needsOpening && !reviewRequested.value) {
+      loadingRoom.value = false
+      startingStage.value = true
+      try {
+        const started = await interviewsApi.start(id)
+        if (token !== loadToken) return
+        applyRoom(started)
+      } catch (error) {
+        if (token !== loadToken) return
+        actionError.value =
+          error instanceof ApiError ? error.message : '生成首轮问题失败，请点击重试。'
+      } finally {
+        if (token === loadToken) {
+          startingStage.value = false
+        }
+      }
+      return
+    }
+  } catch (error) {
+    if (token !== loadToken) return
+    room.value = null
+    loadError.value = error instanceof ApiError ? error.message : '加载面试会话失败，请稍后重试。'
+  } finally {
+    if (token === loadToken) {
+      loadingRoom.value = false
+    }
   }
-  step.value += 1
 }
 
-async function complete() {
-  if (application.value && !isReview.value) {
-    await applications.advanceStage(application.value.id)
+watch([applicationId, requestedPosition, reviewRequested], () => {
+  void loadRoom()
+}, { immediate: true })
+
+async function retryStart(): Promise<void> {
+  if (!applicationId.value || startingStage.value) return
+  const token = loadToken
+  startingStage.value = true
+  actionError.value = null
+  try {
+    const started = await interviewsApi.start(applicationId.value)
+    if (token !== loadToken) {
+      applications.syncApplication(started.application)
+      return
+    }
+    applyRoom(started)
+  } catch (error) {
+    if (token !== loadToken) return
+    actionError.value =
+      error instanceof ApiError ? error.message : '生成首轮问题失败，请重试。'
+  } finally {
+    if (token === loadToken) {
+      startingStage.value = false
+    }
   }
-  router.push({ name: 'applications' })
+}
+
+async function submitAnswer(): Promise<void> {
+  if (!canSubmit.value || !applicationId.value) return
+  const token = loadToken
+  const content = draftAnswer.value.trim()
+  submittingTurn.value = true
+  actionError.value = null
+  try {
+    const updated = await interviewsApi.sendTurn(applicationId.value, content)
+    if (token !== loadToken) {
+      applications.syncApplication(updated.application)
+      if (updated.application.status === 'offer') {
+        void offers.refresh().catch(() => {})
+      }
+      return
+    }
+    draftAnswer.value = ''
+    applyRoom(updated)
+  } catch (error) {
+    if (token !== loadToken) return
+    actionError.value =
+      error instanceof ApiError ? error.message : '提交回答失败，请重试。'
+  } finally {
+    if (token === loadToken) {
+      submittingTurn.value = false
+    }
+  }
+}
+
+async function acceptNextStage(): Promise<void> {
+  if (!applicationId.value || deciding.value) return
+  const token = loadToken
+  deciding.value = true
+  actionError.value = null
+  confirmingDecline.value = false
+  try {
+    await applications.advanceStage(applicationId.value)
+    if (token !== loadToken) return
+    draftAnswer.value = ''
+    if (route.query.position || route.query.review) {
+      await router.replace({ name: 'interview', params: { applicationId: applicationId.value } })
+      if (token === loadToken) {
+        await loadRoom()
+      }
+    } else {
+      await loadRoom()
+    }
+  } catch (error) {
+    if (token !== loadToken) return
+    actionError.value =
+      error instanceof ApiError ? error.message : '进入下一流程失败，请稍后重试。'
+  } finally {
+    if (token === loadToken) {
+      deciding.value = false
+    }
+  }
+}
+
+async function declineNextStage(): Promise<void> {
+  if (!applicationId.value || deciding.value) return
+  const token = loadToken
+  deciding.value = true
+  actionError.value = null
+  try {
+    await applications.declineStage(applicationId.value)
+    if (token !== loadToken) return
+    confirmingDecline.value = false
+    await loadRoom()
+  } catch (error) {
+    if (token !== loadToken) return
+    actionError.value =
+      error instanceof ApiError ? error.message : '拒绝下一流程失败，请稍后重试。'
+  } finally {
+    if (token === loadToken) {
+      deciding.value = false
+    }
+  }
 }
 </script>
 
@@ -165,38 +261,45 @@ async function complete() {
     </div>
 
     <div
-      v-if="loadingSession"
+      v-if="loadingRoom"
       class="mt-8 border border-line bg-paper-light px-6 py-12 text-center"
     >
-      <p class="font-display text-2xl">正在准备面试记录</p>
-      <p class="mt-2 text-sm text-ink-soft">正在根据当前阶段整理面试问题。</p>
+      <p class="font-display text-2xl">正在加载当前阶段</p>
+      <p class="mt-2 text-sm text-ink-soft">正在读取会话记录与阶段评估规则。</p>
     </div>
 
     <div
-      v-else-if="!application || !company || !script"
+      v-else-if="loadError || !room || !application || !stageInfo"
       class="mt-8 border border-line bg-paper-light px-6 py-12 text-center"
     >
-      <p class="font-display text-2xl">这场面试还没有安排</p>
+      <p class="font-display text-2xl">无法打开这场流程</p>
       <p class="mt-2 text-sm text-ink-soft">
-        该投递尚未生成面试脚本，或公司模板已被移除。
+        {{ loadError ?? '该投递记录不存在，或当前阶段尚未开启。' }}
       </p>
-      <RouterLink :to="{ name: 'applications' }" class="btn-line mt-6">返回面试进度</RouterLink>
+      <div class="mt-6 flex justify-center gap-2">
+        <button type="button" class="btn-solid" @click="loadRoom">重新加载</button>
+        <RouterLink :to="{ name: 'applications' }" class="btn-line">返回面试进度</RouterLink>
+      </div>
     </div>
 
     <template v-else>
       <header class="mt-4 border-b border-line pb-6">
         <div class="grid gap-5 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-start">
-          <CompanyMark :text="company.logoText" :accent="company.accent" size="lg" />
+          <CompanyMark
+            v-if="company"
+            :text="company.logoText"
+            :accent="company.accent"
+            size="lg"
+          />
           <div class="min-w-0">
-            <p class="text-[0.66rem] text-ink-faint">
+            <p v-if="company" class="text-[0.66rem] text-ink-faint">
               {{ company.name }} · {{ company.englishName }}
             </p>
             <h1 class="mt-1 font-display text-3xl leading-tight tracking-tight sm:text-4xl">
               {{ application.jobTitle }}
             </h1>
             <p class="mt-2 text-[0.72rem] text-ink-faint">
-              <template v-if="screening">初筛官 {{ screening.reviewer }} · {{ screening.reviewerTitle }}</template>
-              <template v-else>面试官 {{ script.interviewer }} · {{ script.interviewerTitle }}</template>
+              {{ roleMeta.name }} · {{ roleMeta.title }}
             </p>
           </div>
           <span
@@ -204,13 +307,23 @@ async function complete() {
             :class="
               isReview
                 ? 'text-ink-faint'
-                : finished
+                : pendingTransition
                   ? 'text-moss'
-                  : 'text-vermilion'
+                  : evaluation && !evaluation.passed
+                    ? 'text-ink-faint'
+                    : 'text-vermilion'
             "
             aria-hidden="true"
           >
-            {{ isReview ? '复盘' : finished ? '已结束' : '进行中' }}
+            {{
+              isReview
+                ? '复盘'
+                : pendingTransition
+                  ? '待决定'
+                  : evaluation
+                    ? '已评估'
+                    : '进行中'
+            }}
           </span>
         </div>
 
@@ -220,236 +333,335 @@ async function complete() {
               {{ reviewRequested ? '复盘阶段' : '当前阶段' }}
             </dt>
             <dd class="mt-1 text-[0.76rem]">
-              {{ STAGE_LABELS[script.stage] }}
+              {{ stageInfo.title || STAGE_LABELS[stageInfo.kind] }}
             </dd>
           </div>
-          <template v-if="screening">
-            <div>
-              <dt class="text-[0.62rem] text-ink-faint">简历评分</dt>
-              <dd class="mt-1 font-mono text-[0.76rem] text-vermilion">
-                {{ screening.score }} / 100
-              </dd>
-            </div>
-            <div>
-              <dt class="text-[0.62rem] text-ink-faint">评估维度</dt>
-              <dd class="mt-1 text-[0.76rem]">
-                {{ screening.dimensions.map((item) => item.label).join(' / ') }}
-              </dd>
-            </div>
-            <div>
-              <dt class="text-[0.62rem] text-ink-faint">初筛结论</dt>
-              <dd class="mt-1 text-[0.76rem]">{{ screening.verdict }}</dd>
-            </div>
-          </template>
-          <template v-else>
-            <div>
-              <dt class="text-[0.62rem] text-ink-faint">面试重点</dt>
-              <dd class="mt-1 text-[0.76rem]">{{ script.focus.join(' / ') }}</dd>
-            </div>
-            <div>
-              <dt class="text-[0.62rem] text-ink-faint">预计时长</dt>
-              <dd class="mt-1 text-[0.76rem]">{{ script.estimatedMinutes }} 分钟</dd>
-            </div>
-            <div>
-              <dt class="text-[0.62rem] text-ink-faint">已用时间</dt>
-              <dd class="mt-1 font-mono text-[0.76rem]">{{ isReview ? '—' : elapsed }}</dd>
-            </div>
-          </template>
+          <div>
+            <dt class="text-[0.62rem] text-ink-faint">考核维度</dt>
+            <dd class="mt-1 text-[0.76rem]">
+              {{ stageInfo.focus.join(' / ') || '综合评估' }}
+            </dd>
+          </div>
+          <div>
+            <dt class="text-[0.62rem] text-ink-faint">对话轮次</dt>
+            <dd class="mt-1 font-mono text-[0.76rem]">
+              {{ stageInfo.userRounds }} / {{ stageInfo.maxRounds }} 轮（至少 {{ stageInfo.minRounds }} 轮）
+            </dd>
+          </div>
+          <div>
+            <dt class="text-[0.62rem] text-ink-faint">通过分数线</dt>
+            <dd class="mt-1 font-mono text-[0.76rem] text-vermilion">
+              {{ stageInfo.passScore }} / 100
+            </dd>
+          </div>
         </dl>
       </header>
 
       <div class="mt-7 grid gap-9 lg:grid-cols-[minmax(0,1fr)_18rem]">
-        <div>
-          <div v-if="isReview" class="mb-4 border border-line bg-paper-deep/60 px-4 py-3">
+        <div class="space-y-5">
+          <div v-if="isReview" class="border border-line bg-paper-deep/60 px-4 py-3">
             <p class="text-[0.64rem] text-ink-faint">
-              {{ reviewRequested ? '阶段复盘 / STAGE REVIEW' : '复盘模式 / REVIEW' }}
+              {{ reviewRequested ? '阶段复盘 / STAGE REVIEW' : '流程已结束 / REVIEW' }}
             </p>
             <p class="mt-1 text-[0.7rem] leading-5 text-ink-soft">
               {{
-                screening
-                  ? '这是该投递的简历初筛解析记录，包含评分与评估结论，仅供回顾。'
-                  : reviewRequested
-                    ? '这是本轮已完成阶段的面试记录，仅供回顾，不能继续作答。'
-                    : '这场流程已经结束，只能查看面试问题，不能继续作答。'
+                application.status === 'withdrawn'
+                  ? '你已拒绝后续流程，此处保留该阶段的真实对话与模型评分供回顾。'
+                  : application.status === 'rejected'
+                    ? '本流程未通过评估，此处保留该阶段的真实对话与模型评分供复盘。'
+                    : '这是已完成阶段的真实对话与模型评分记录，仅供回顾。'
               }}
             </p>
           </div>
 
-          <div v-if="screening" class="border border-line bg-paper-light">
+          <div
+            v-if="actionError"
+            class="flex flex-wrap items-center justify-between gap-3 border border-vermilion/60 bg-paper-light px-4 py-3 text-[0.74rem] text-vermilion"
+            role="alert"
+          >
+            <span>{{ actionError }}</span>
+            <button
+              v-if="room.needsOpening && !startingStage"
+              type="button"
+              class="btn-line py-1 text-[0.68rem]"
+              @click="retryStart"
+            >
+              重新生成首问
+            </button>
+          </div>
+
+          <!-- 对话记录面板 -->
+          <div class="border border-line bg-paper-light">
             <div
               class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 text-[0.66rem] text-ink-faint sm:px-6"
             >
-              <span>简历解析 / RESUME SCREENING</span>
-              <span class="font-mono text-vermilion">{{ screening.score }} / 100</span>
+              <span>对话记录 / TRANSCRIPT</span>
+              <span>已答 {{ stageInfo.userRounds }} / {{ stageInfo.maxRounds }} 轮</span>
+            </div>
+            <div class="h-0.5 bg-paper-deep">
+              <div class="h-0.5 bg-vermilion transition-all" :style="{ width: `${progressPercent}%` }" />
+            </div>
+
+            <div
+              v-if="startingStage && !messages.length"
+              class="px-6 py-10 text-center"
+            >
+              <p class="font-display text-xl">{{ roleMeta.name }}正在准备第一个问题…</p>
+              <p class="mt-2 text-[0.72rem] text-ink-soft">
+                系统正在结合你的简历与岗位要求生成开场提问，请稍候。
+              </p>
+            </div>
+
+            <div
+              v-else-if="!messages.length"
+              class="px-6 py-10 text-center text-sm text-ink-soft"
+            >
+              <p>本阶段暂无对话记录。</p>
+              <button
+                v-if="room.needsOpening && !isReview"
+                type="button"
+                class="btn-solid mt-4"
+                @click="retryStart"
+              >
+                生成第一个问题
+              </button>
+            </div>
+
+            <ol v-else class="divide-y divide-line">
+              <li
+                v-for="message in messages"
+                :key="message.seq"
+                class="px-4 py-5 sm:px-6 sm:py-5"
+              >
+                <div class="flex gap-3 sm:gap-5">
+                  <span
+                    class="w-12 shrink-0 text-[0.66rem]"
+                    :class="message.role === 'assistant' ? 'text-vermilion' : 'text-ink-faint'"
+                  >
+                    {{ message.role === 'assistant' ? roleMeta.name.slice(0, 4) : '你的回答' }}
+                  </span>
+                  <div class="min-w-0 flex-1">
+                    <p
+                      class="whitespace-pre-line text-sm leading-7"
+                      :class="message.role === 'assistant' ? 'text-ink' : 'text-ink-soft'"
+                    >
+                      {{ message.content }}
+                    </p>
+                  </div>
+                </div>
+              </li>
+            </ol>
+
+            <div
+              v-if="submittingTurn"
+              class="border-t border-line bg-paper-deep/40 px-4 py-4 text-[0.74rem] text-ink-soft sm:px-6"
+            >
+              {{ roleMeta.name }}正在阅读你的回答并评估中，请稍候…
+            </div>
+
+            <!-- 候选人输入框（进行中且未完成评估时显示；不提供手动结束按钮） -->
+            <div
+              v-if="canInput"
+              class="border-t border-dashed border-line px-4 py-5 sm:px-6"
+            >
+              <label
+                for="candidate-answer"
+                class="flex items-baseline justify-between gap-2 text-[0.64rem] text-ink-faint"
+              >
+                <span>写下你的回答</span>
+                <span>{{ draftAnswer.trim().length }} / 4000 字</span>
+              </label>
+              <textarea
+                id="candidate-answer"
+                v-model="draftAnswer"
+                class="field mt-2 text-sm leading-6"
+                rows="5"
+                maxlength="4000"
+                :disabled="submittingTurn"
+                placeholder="先给结论，再讲过程、取舍和量化结果。"
+              />
+              <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
+                <p class="max-w-sm text-[0.62rem] leading-4 text-ink-faint">
+                  模型将在信息充分（满 {{ stageInfo.minRounds }} 轮后）或达到 {{ stageInfo.maxRounds }} 轮上限时自动给出各维度评分与系统评估结论。
+                </p>
+                <button
+                  type="button"
+                  class="btn-solid"
+                  :disabled="!canSubmit"
+                  @click="submitAnswer"
+                >
+                  {{ submittingTurn ? '提交中…' : '提交回答' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 系统评估报告卡片 -->
+          <section v-if="evaluation" class="border border-line bg-paper-light">
+            <div
+              class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 text-[0.66rem] text-ink-faint sm:px-6"
+            >
+              <span>阶段评估报告 / STAGE EVALUATION</span>
+              <span
+                class="border px-2 py-0.5 text-[0.62rem]"
+                :class="
+                  evaluation.passed
+                    ? 'border-moss/60 text-moss'
+                    : 'border-vermilion/60 text-vermilion'
+                "
+              >
+                {{ evaluation.passed ? '系统评估通过' : '未达通过线' }}
+              </span>
             </div>
 
             <div class="px-4 py-5 sm:px-6 sm:py-6">
-              <p class="text-[0.8rem] leading-7 text-ink-soft">{{ screening.summary }}</p>
+              <div class="flex flex-wrap items-baseline justify-between gap-4 border-b border-line pb-4">
+                <div>
+                  <p class="text-[0.64rem] text-ink-faint">系统加权总分</p>
+                  <p class="mt-1 font-mono text-3xl leading-none text-ink">
+                    {{ evaluation.total }}
+                    <span class="text-sm text-ink-faint">/ 100</span>
+                  </p>
+                </div>
+                <p class="text-[0.72rem] text-ink-soft">
+                  本阶段通过线：<span class="font-mono text-ink">{{ evaluation.passScore }}</span> 分
+                </p>
+              </div>
+
+              <p class="mt-4 whitespace-pre-line text-[0.8rem] leading-7 text-ink-soft">
+                {{ evaluation.summary }}
+              </p>
 
               <dl class="mt-6 grid gap-x-6 gap-y-4 sm:grid-cols-2">
                 <div
-                  v-for="dimension in screening.dimensions"
-                  :key="dimension.label"
+                  v-for="dimension in evaluation.dimensions"
+                  :key="dimension.key"
                   class="border-t border-line pt-2.5"
                 >
                   <div class="flex items-baseline justify-between gap-2">
-                    <dt class="text-[0.7rem] text-ink">{{ dimension.label }}</dt>
-                    <dd class="font-mono text-[0.62rem] text-vermilion">{{ dimension.score }}</dd>
+                    <dt class="text-[0.72rem] text-ink">
+                      {{ dimension.label }}
+                      <span v-if="dimension.weight > 0" class="text-[0.6rem] text-ink-faint">
+                        （权重 {{ dimension.weight }}%）
+                      </span>
+                    </dt>
+                    <dd class="font-mono text-[0.66rem] text-vermilion">{{ dimension.score }}</dd>
                   </div>
                   <div class="mt-1.5 h-0.5 bg-paper-deep">
                     <div class="h-0.5 bg-ink" :style="{ width: `${dimension.score}%` }" />
                   </div>
-                  <dd class="mt-1.5 text-[0.64rem] leading-5 text-ink-faint">
+                  <dd class="mt-1.5 text-[0.66rem] leading-5 text-ink-faint">
                     {{ dimension.note }}
                   </dd>
                 </div>
               </dl>
 
-              <div class="mt-6 grid gap-5 border-t border-line pt-5 sm:grid-cols-2">
-                <div>
-                  <p class="eyebrow">简历亮点</p>
-                  <ul class="mt-2 space-y-1.5">
-                    <li
-                      v-for="highlight in screening.highlights"
-                      :key="highlight"
-                      class="flex gap-2 text-[0.72rem] leading-5 text-ink-soft"
-                    >
-                      <span class="pt-0.5 text-[0.6rem] text-moss" aria-hidden="true">—</span>
-                      <span>{{ highlight }}</span>
-                    </li>
-                  </ul>
-                </div>
-                <div>
-                  <p class="eyebrow">待确认</p>
-                  <ul class="mt-2 space-y-1.5">
-                    <li
-                      v-for="concern in screening.concerns"
-                      :key="concern"
-                      class="flex gap-2 text-[0.72rem] leading-5 text-ink-soft"
-                    >
-                      <span class="pt-0.5 text-[0.6rem] text-vermilion" aria-hidden="true">—</span>
-                      <span>{{ concern }}</span>
-                    </li>
-                  </ul>
-                </div>
-              </div>
-
+              <!-- 评估通过且存在待决下一流程：允许用户接受或拒绝 -->
               <div
-                class="mt-6 flex flex-wrap items-end justify-between gap-4 border border-ink bg-ink px-4 py-4 text-paper-light"
+                v-if="pendingTransition && !isReview"
+                class="mt-6 border border-ink bg-ink px-5 py-5 text-paper-light"
               >
-                <div>
-                  <p class="text-[0.62rem] text-paper-light/50">初筛结论 / SCREENING RESULT</p>
-                  <p class="mt-1.5 font-display text-xl leading-tight">
-                    {{ screening.verdict }}
-                  </p>
-                </div>
-                <p class="font-mono text-2xl leading-none">
-                  {{ screening.score }}
-                  <span class="text-[0.66rem] text-paper-light/60">/ 100</span>
+                <p class="text-[0.62rem] text-paper-light/60">
+                  下一流程确认 / NEXT STAGE DECISION
                 </p>
-              </div>
-            </div>
-          </div>
+                <p class="mt-2 font-display text-2xl leading-tight">
+                  本阶段已通过，是否进入「{{ pendingTransition.nextStageTitle }}」？
+                </p>
+                <p class="mt-2 text-[0.72rem] leading-5 text-paper-light/70">
+                  接受后将立即推进至下一流程并开启新阶段提问；若选择拒绝，本次投递将标记为已撤回并结束后续流程。
+                </p>
 
-          <div v-else class="border border-line bg-paper-light">
-            <div
-              class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 text-[0.66rem] text-ink-faint sm:px-6"
-            >
-              <span>面试记录 / INTERVIEW TRANSCRIPT</span>
-              <span>{{ answeredCount }} / {{ turns.length }} 已答</span>
-            </div>
-            <div class="h-0.5 bg-paper-deep">
-              <div class="h-0.5 bg-vermilion transition-all" :style="{ width: `${progress}%` }" />
-            </div>
+                <div class="mt-4 flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    class="btn-paper"
+                    :disabled="deciding"
+                    @click="acceptNextStage"
+                  >
+                    {{
+                      deciding
+                        ? '处理中…'
+                        : `接受，进入${pendingTransition.nextStageTitle} →`
+                    }}
+                  </button>
 
-            <ol class="divide-y divide-line">
-              <li
-                v-for="(turn, index) in visibleTurns"
-                :key="index"
-                class="px-4 py-5 sm:px-6 sm:py-6"
-              >
-                <div class="flex gap-3 sm:gap-5">
-                  <span class="shrink-0 text-[0.66rem] text-vermilion">
-                    问 {{ String(index + 1).padStart(2, '0') }}
-                  </span>
-                  <div class="min-w-0 flex-1">
-                    <p class="font-display text-lg leading-7">{{ turn.question }}</p>
-                    <p v-if="turn.followUp" class="mt-1.5 text-[0.68rem] leading-5 text-ink-faint">
-                      追问 · {{ turn.followUp }}
-                    </p>
-
-                    <div
-                      v-if="index === step && !finished && !isReview"
-                      class="mt-4 border-t border-dashed border-line pt-4"
+                  <button
+                    v-if="!confirmingDecline"
+                    type="button"
+                    class="border border-paper-light/40 px-4 py-2 text-[0.74rem] text-paper-light transition hover:border-paper-light hover:bg-paper-light/10"
+                    :disabled="deciding"
+                    @click="confirmingDecline = true"
+                  >
+                    拒绝下一流程
+                  </button>
+                  <template v-else>
+                    <button
+                      type="button"
+                      class="border border-vermilion bg-vermilion px-4 py-2 text-[0.74rem] text-paper-light transition hover:opacity-90"
+                      :disabled="deciding"
+                      @click="declineNextStage"
                     >
-                      <label
-                        :for="`answer-${index}`"
-                        class="flex items-baseline justify-between gap-2 text-[0.64rem] text-ink-faint"
-                      >
-                        <span>写下你的回答 / 至少 8 字</span>
-                        <span>{{ currentAnswer.trim().length }} 字</span>
-                      </label>
-                      <textarea
-                        :id="`answer-${index}`"
-                        v-model="currentAnswer"
-                        class="field mt-2 text-sm leading-6"
-                        rows="5"
-                        placeholder="先给结论，再讲过程和结果。像真正面试一样组织语言。"
-                      />
-                      <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
-                        <p class="max-w-xs text-[0.6rem] leading-4 text-ink-faint">
-                          提交后进入下一问，无法回退修改。
-                        </p>
-                        <button
-                          type="button"
-                          class="btn-solid"
-                          :disabled="!canSubmit"
-                          @click="submit"
-                        >
-                          {{ step === turns.length - 1 ? '提交并结束面试' : '提交，进入下一问' }}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div v-else class="mt-4 border-l-2 border-line pl-3">
-                      <p class="text-[0.62rem] text-ink-faint">
-                        答 {{ String(index + 1).padStart(2, '0') }}
-                      </p>
-                      <p class="mt-1 whitespace-pre-line text-sm leading-6 text-ink-soft">
-                        {{
-                          answers[index] ||
-                          (isReview ? '复盘模式：此处仅保留问题。' : '（未作答）')
-                        }}
-                      </p>
-                    </div>
-                  </div>
+                      {{ deciding ? '处理中…' : '确认拒绝并结束投递' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="border border-paper-light/40 px-3 py-2 text-[0.74rem] text-paper-light/80 transition hover:text-paper-light"
+                      :disabled="deciding"
+                      @click="confirmingDecline = false"
+                    >
+                      取消
+                    </button>
+                  </template>
                 </div>
-              </li>
-            </ol>
-          </div>
-
-          <div
-            v-if="finished && !isReview"
-            class="mt-5 border border-ink bg-ink px-5 py-5 text-paper-light"
-          >
-            <div class="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <p class="text-[0.64rem] text-paper-light/50">
-                  本轮记录完成 / SESSION COMPLETE
-                </p>
-                <p class="mt-2 font-display text-3xl leading-none">
-                  {{ score }}
-                  <span class="text-sm text-paper-light/60">/ 100 · 模拟评估</span>
-                </p>
-                <p class="mt-1.5 text-[0.66rem] text-paper-light/60">
-                  共回答 {{ answeredCount }} 题 · 用时 {{ elapsed }}
-                </p>
               </div>
-              <button type="button" class="btn-paper" @click="complete">
-                完成本轮，推进流程 →
-              </button>
+
+              <!-- 末阶段 Offer 已生成 -->
+              <div
+                v-else-if="evaluation.offer"
+                class="mt-6 border border-ink bg-ink px-5 py-5 text-paper-light"
+              >
+                <p class="text-[0.62rem] text-paper-light/60">OFFER 已签发 / OFFER ISSUED</p>
+                <p class="mt-2 font-display text-2xl leading-tight">
+                  ¥{{ evaluation.offer.baseSalary.toLocaleString() }} / 月 ·
+                  {{ evaluation.offer.months }} 薪<template v-if="evaluation.offer.city"> · {{ evaluation.offer.city }}</template>
+                </p>
+                <p v-if="evaluation.offer.bonus" class="mt-1.5 text-[0.72rem] text-paper-light/70">
+                  奖金条款：{{ evaluation.offer.bonus }}
+                </p>
+                <p class="mt-1 text-[0.68rem] text-paper-light/60">
+                  答复截止日期：{{ evaluation.offer.deadline }}
+                </p>
+                <RouterLink :to="{ name: 'offers' }" class="btn-paper mt-4">
+                  前往 Offer 清单接受或拒绝 →
+                </RouterLink>
+              </div>
+
+              <!-- 历史已做决策提示 -->
+              <div
+                v-else-if="room.decision"
+                class="mt-6 border border-line bg-paper-deep/50 px-4 py-3 text-[0.74rem] text-ink-soft"
+              >
+                {{
+                  room.decision === 'accepted'
+                    ? '你已接受评估结果并进入下一流程。'
+                    : '你已拒绝进入下一流程，本次投递已结束。'
+                }}
+              </div>
+
+              <!-- 未通过提示 -->
+              <div
+                v-else-if="!evaluation.passed"
+                class="mt-6 border border-line bg-paper-deep/50 px-4 py-4"
+              >
+                <p class="text-[0.76rem] font-medium text-ink">
+                  本阶段得分 {{ evaluation.total }} 分，未达到 {{ evaluation.passScore }} 分通过线，本次投递已结束。
+                </p>
+                <RouterLink :to="{ name: 'applications' }" class="btn-line mt-3">
+                  返回面试进度
+                </RouterLink>
+              </div>
             </div>
-          </div>
+          </section>
         </div>
 
         <aside class="space-y-6">
@@ -457,14 +669,17 @@ async function complete() {
             <div class="flex items-baseline justify-between border-b border-line pb-2">
               <h2 class="font-display text-lg">流程位置</h2>
               <span class="text-[0.64rem] text-ink-faint">
-                {{ STAGE_LABELS[script.stage] }}
+                {{ stageInfo.title || STAGE_LABELS[stageInfo.kind] }}
               </span>
             </div>
             <div class="mt-3">
               <StageRail
                 :stages="application.stages"
                 :application-id="application.id"
-                :active-stage="isReview ? undefined : application.currentStage"
+                :active-stage="isReview || pendingTransition ? undefined : application.currentStage"
+                :active-position="
+                  isReview || pendingTransition ? undefined : application.currentStagePosition
+                "
                 dense
               />
             </div>
@@ -472,30 +687,22 @@ async function complete() {
           </section>
 
           <section class="border border-line p-4">
-            <p class="text-[0.64rem] text-ink-faint">{{ screening ? '初筛官' : '面试官' }}</p>
-            <p class="mt-2 font-display text-lg">
-              {{ screening ? screening.reviewer : script.interviewer }}
-            </p>
-            <p class="text-[0.64rem] text-ink-faint">
-              {{ screening ? screening.reviewerTitle : script.interviewerTitle }}
-            </p>
+            <p class="text-[0.64rem] text-ink-faint">当前角色</p>
+            <p class="mt-2 font-display text-lg">{{ roleMeta.name }}</p>
+            <p class="text-[0.64rem] text-ink-faint">{{ roleMeta.title }}</p>
             <div class="mt-3 flex flex-wrap gap-1.5">
-              <span
-                v-for="focus in screening ? screening.dimensions.map((item) => item.label) : script.focus"
-                :key="focus"
-                class="chip"
-              >
+              <span v-for="focus in stageInfo.focus" :key="focus" class="chip">
                 {{ focus }}
               </span>
             </div>
           </section>
 
-          <section v-if="!screening" class="border border-line p-4">
-            <p class="text-[0.64rem] text-ink-faint">作答提示</p>
+          <section class="border border-line p-4">
+            <p class="text-[0.64rem] text-ink-faint">评估说明</p>
             <ul class="mt-3 space-y-2 text-[0.66rem] leading-5 text-ink-soft">
-              <li>· 用「情境—行动—结果」组织项目经历。</li>
-              <li>· 数字比形容词有说服力，尽量给出指标。</li>
-              <li>· 不确定的问题，说出你的假设和验证方式。</li>
+              <li>· 模型按各考核维度独立打分，总分与是否通过由系统计算。</li>
+              <li>· 评估通过后，可自主决定接受进入下一流程或拒绝结束投递。</li>
+              <li>· 评估未达通过线时，流程自动结束并保留完整复盘记录。</li>
             </ul>
           </section>
 

@@ -11,9 +11,15 @@ export const useApplicationsStore = defineStore('applications', () => {
 
   function init(): Promise<void> {
     if (!initPromise) {
-      initPromise = applicationsApi.list().then((value) => {
-        applications.value = value
-      })
+      initPromise = applicationsApi
+        .list()
+        .then((value) => {
+          applications.value = value
+        })
+        .catch((error) => {
+          initPromise = null
+          throw error
+        })
     }
     return initPromise
   }
@@ -24,6 +30,17 @@ export const useApplicationsStore = defineStore('applications', () => {
 
   function forCompany(companyId: string): Application[] {
     return applications.value.filter((application) => application.companyId === companyId)
+  }
+
+  function syncApplication(updated: Application): void {
+    const exists = applications.value.some((application) => application.id === updated.id)
+    if (exists) {
+      applications.value = applications.value.map((application) =>
+        application.id === updated.id ? updated : application,
+      )
+    } else {
+      applications.value = [updated, ...applications.value]
+    }
   }
 
   async function applyToJob(
@@ -44,14 +61,15 @@ export const useApplicationsStore = defineStore('applications', () => {
     return created
   }
 
-  async function advanceStage(id: string): Promise<Application | undefined> {
-    if (!byId(id)) {
-      return undefined
-    }
+  async function advanceStage(id: string): Promise<Application> {
     const updated = await applicationsApi.advance(id)
-    applications.value = applications.value.map((application) =>
-      application.id === id ? updated : application,
-    )
+    syncApplication(updated)
+    return updated
+  }
+
+  async function declineStage(id: string): Promise<Application> {
+    const updated = await applicationsApi.decline(id)
+    syncApplication(updated)
     return updated
   }
 
@@ -60,7 +78,9 @@ export const useApplicationsStore = defineStore('applications', () => {
     init,
     byId,
     forCompany,
+    syncApplication,
     applyToJob,
     advanceStage,
+    declineStage,
   }
 })

@@ -22,6 +22,7 @@ pub enum ErrorCode {
     PayloadTooLarge,
     UnsupportedMediaType,
     RateLimited,
+    UpstreamError,
     InternalError,
 }
 
@@ -37,6 +38,7 @@ impl ErrorCode {
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::UpstreamError => StatusCode::BAD_GATEWAY,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -136,6 +138,11 @@ impl ApiError {
     /// 429 触发限流。
     pub fn rate_limited(message: impl Into<String>) -> Self {
         Self::with_code(ErrorCode::RateLimited, message.into())
+    }
+
+    /// 502 模型上游请求或评估失败；只返回安全文案，细节仅进日志。
+    pub fn upstream_error(message: impl Into<String>) -> Self {
+        Self::with_code(ErrorCode::UpstreamError, message.into())
     }
 
     /// 500 内部错误；对外只给固定文案，细节仅进日志。

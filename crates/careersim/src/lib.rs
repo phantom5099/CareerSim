@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod interview;
 pub mod llm;
 pub mod pipeline;
 pub mod resume;
