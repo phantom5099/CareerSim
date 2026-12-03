@@ -13,8 +13,8 @@ use super::{
     context::{BuildOptions, ContextBuilder, TurnContext},
     session::{
         CompleteStageBatch, Session, SessionError, SessionId, SessionService, StageCompletion,
-        StageEvaluationRecord, ToolStatus, TurnEndReason, TurnId, assistant_count_in_stage,
-        user_round_in_stage,
+        StageEvaluationRecord, StageTransitionDecision, ToolStatus, TurnEndReason, TurnId,
+        assistant_count_in_stage, has_opening_in_stage, user_round_in_stage,
     },
     tool::{
         CONTROL_ACTION_NAME, CompleteStageArgs, CompleteStageError, ToolCall, ToolRegistry,
@@ -25,7 +25,7 @@ use crate::{
     error::error_chain,
     llm::client::{LlmClient, LlmError, ToolChoice},
     pipeline::{
-        model::{StageKind, StageOutcome, build_offer_terms, plan_transition},
+        model::{StageDefinition, StageKind, StageOutcome, build_offer_terms, plan_transition},
         rubric::{SUMMARY_MAX_CHARS, evaluate},
     },
 };
@@ -61,6 +61,25 @@ pub enum LoopError {
     Session(#[from] SessionError),
     #[error("turn context stage `{context}` does not match session stage `{session}`")]
     StageMismatch { context: String, session: String },
+    #[error("current stage is already completed")]
+    StageAlreadyCompleted,
+}
+
+fn opening_instruction(stage: &StageDefinition) -> String {
+    match stage.kind {
+        StageKind::Exam => format!(
+            "系统引导：请开始「{}」阶段，先简短说明作答方式，然后直接向候选人提出第一道题目。不要调用任何工具，不要输出评分。",
+            stage.title
+        ),
+        StageKind::Offer => format!(
+            "系统引导：请开始「{}」阶段，先向候选人说明已进入 Offer 沟通，再提出关于薪资、城市或入职意向的第一个问题。不要调用任何工具，不要输出评分。",
+            stage.title
+        ),
+        _ => format!(
+            "系统引导：请开始「{}」阶段，先简短致意，然后直接向候选人提出第一个问题。不要调用任何工具，不要输出评分。",
+            stage.title
+        ),
+    }
 }
 
 /// 非法输出的机器码载荷；不含内部细节。
@@ -168,6 +187,13 @@ impl AgentLoop {
                 ),
             });
         }
+        if session.stage_completed {
+            warn!(
+                error_kind = "stage_completed",
+                "turn rejected on completed stage"
+            );
+            return Err(LoopError::StageAlreadyCompleted);
+        }
 
         let turn_id = self
             .sessions
@@ -226,9 +252,10 @@ impl AgentLoop {
                     .await;
             }
 
-            // §8.2：本次响应后助手消息数将超过 max_rounds 时进入评估轮。
-            let evaluation_mode =
-                assistant_count_in_stage(&session) + 1 > usize::from(ctx.stage.max_rounds);
+            // §8.2：达到最少轮次且本次响应后助手消息数将超过 max_rounds 时进入评估轮。
+            let evaluation_mode = user_round_in_stage(&session)
+                >= usize::from(ctx.stage.min_rounds)
+                && assistant_count_in_stage(&session) + 1 > usize::from(ctx.stage.max_rounds);
             let tools = if evaluation_mode {
                 vec![control_spec.clone()]
             } else {
@@ -249,7 +276,15 @@ impl AgentLoop {
 
             let mut request = match self
                 .context
-                .build(&session, ctx, &tools, BuildOptions::default())
+                .build(
+                    &session,
+                    ctx,
+                    &tools,
+                    BuildOptions {
+                        evaluation_mode,
+                        ..BuildOptions::default()
+                    },
+                )
                 .await
             {
                 Ok(request) => request,
@@ -351,6 +386,29 @@ impl AgentLoop {
                             Some("empty response".to_owned()),
                         )
                         .await;
+                }
+                if evaluation_mode {
+                    if repairs_left == 0 {
+                        return self
+                            .finish_turn(
+                                &mut session,
+                                turn_id,
+                                TurnEndReason::Error,
+                                steps,
+                                output,
+                                Some("evaluation_failed".to_owned()),
+                            )
+                            .await;
+                    }
+                    repairs_left -= 1;
+                    self.sessions
+                        .record_system_message(
+                            &mut session,
+                            turn_id,
+                            "系统提示：本阶段已达到最大轮次，请立即调用 complete_stage 提交各维度评分与总评，不要回复普通文本。".to_owned(),
+                        )
+                        .await?;
+                    continue;
                 }
                 return self
                     .finish_turn(
@@ -555,6 +613,212 @@ impl AgentLoop {
             None,
         )
         .await
+    }
+
+    /// 由系统触发当前阶段的开场提问；若本阶段已有开场或已完成则幂等返回 `Ok(None)`。
+    #[instrument(
+        name = "agent.run_opening_turn",
+        level = "debug",
+        skip(self, ctx, cancel),
+        fields(
+            session_id = %id,
+            stage = %ctx.stage.position,
+            stage_kind = %ctx.stage.kind.as_str(),
+            turn_id = field::Empty
+        )
+    )]
+    pub async fn run_opening_turn(
+        &self,
+        id: SessionId,
+        ctx: &TurnContext,
+        cancel: CancellationToken,
+    ) -> Result<Option<TurnResult>, LoopError> {
+        let lock = self.session_lock(id);
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                warn!(session_id = %id, error_kind = "session_busy", "opening turn rejected");
+                return Err(LoopError::SessionBusy);
+            }
+        };
+
+        let mut session = self.sessions.load(id).await.map_err(|error| {
+            log_session_error("load", id, None, &error);
+            LoopError::from(error)
+        })?;
+        if session.current_stage.position != ctx.stage.position
+            || session.current_stage.kind != ctx.stage.kind
+            || ctx.pipeline.get(ctx.stage.position) != Some(&ctx.stage)
+        {
+            warn!(error_kind = "stage_mismatch", "opening context rejected");
+            return Err(LoopError::StageMismatch {
+                context: format!("{}:{}", ctx.stage.position, ctx.stage.kind.as_str()),
+                session: format!(
+                    "{}:{}",
+                    session.current_stage.position,
+                    session.current_stage.kind.as_str()
+                ),
+            });
+        }
+        if session.stage_completed || has_opening_in_stage(&session) {
+            return Ok(None);
+        }
+
+        let turn_id = self
+            .sessions
+            .start_turn(&mut session)
+            .await
+            .map_err(|error| {
+                log_session_error("start_turn", id, None, &error);
+                LoopError::from(error)
+            })?;
+        Span::current().record("turn_id", turn_id.0);
+
+        if cancel.is_cancelled() {
+            return self
+                .finish_turn(
+                    &mut session,
+                    turn_id,
+                    TurnEndReason::Interrupted,
+                    0,
+                    String::new(),
+                    None,
+                )
+                .await
+                .map(Some);
+        }
+
+        self.sessions
+            .record_system_message(&mut session, turn_id, opening_instruction(&ctx.stage))
+            .await
+            .map_err(|error| {
+                log_session_error("record_system_message", id, Some(turn_id), &error);
+                LoopError::from(error)
+            })?;
+
+        let request = match self
+            .context
+            .build(&session, ctx, &[], BuildOptions::default())
+            .await
+        {
+            Ok(request) => request,
+            Err(err) => {
+                error!(
+                    session_id = %id,
+                    turn_id = turn_id.0,
+                    error_kind = "context_build",
+                    "failed to build opening model context"
+                );
+                return self
+                    .finish_turn(
+                        &mut session,
+                        turn_id,
+                        TurnEndReason::Error,
+                        0,
+                        String::new(),
+                        Some(error_chain(&err)),
+                    )
+                    .await
+                    .map(Some);
+            }
+        };
+
+        let response = match self.llm.complete(request, &cancel).await {
+            Ok(response) => response,
+            Err(LlmError::Cancelled) => {
+                return self
+                    .finish_turn(
+                        &mut session,
+                        turn_id,
+                        TurnEndReason::Interrupted,
+                        0,
+                        String::new(),
+                        None,
+                    )
+                    .await
+                    .map(Some);
+            }
+            Err(err) => {
+                error!(
+                    session_id = %id,
+                    turn_id = turn_id.0,
+                    error_kind = "llm",
+                    "opening model request failed"
+                );
+                let reason = if cancel.is_cancelled() {
+                    TurnEndReason::Interrupted
+                } else {
+                    TurnEndReason::Error
+                };
+                let error_text = (reason == TurnEndReason::Error).then(|| error_chain(&err));
+                return self
+                    .finish_turn(&mut session, turn_id, reason, 0, String::new(), error_text)
+                    .await
+                    .map(Some);
+            }
+        };
+
+        let output = response.content.clone();
+        self.sessions
+            .record_assistant_message(
+                &mut session,
+                turn_id,
+                response.content,
+                Vec::new(),
+                response.usage,
+            )
+            .await?;
+        if output.trim().is_empty() {
+            return self
+                .finish_turn(
+                    &mut session,
+                    turn_id,
+                    TurnEndReason::Error,
+                    1,
+                    output,
+                    Some("empty response".to_owned()),
+                )
+                .await
+                .map(Some);
+        }
+        self.finish_turn(&mut session, turn_id, TurnEndReason::Done, 1, output, None)
+            .await
+            .map(Some)
+    }
+
+    /// 在会话锁保护下写入候选人对下一阶段的接受或拒绝决策，防止与在途回合竞态。
+    #[instrument(
+        name = "agent.decide_stage_transition",
+        level = "debug",
+        skip(self, decision),
+        fields(session_id = %id)
+    )]
+    pub async fn decide_stage_transition(
+        &self,
+        id: SessionId,
+        decision: StageTransitionDecision,
+    ) -> Result<Session, LoopError> {
+        let lock = self.session_lock(id);
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                warn!(session_id = %id, error_kind = "session_busy", "stage decision rejected");
+                return Err(LoopError::SessionBusy);
+            }
+        };
+
+        let mut session = self.sessions.load(id).await.map_err(|error| {
+            log_session_error("load", id, None, &error);
+            LoopError::from(error)
+        })?;
+        self.sessions
+            .decide_stage_transition(&mut session, decision)
+            .await
+            .map_err(|error| {
+                log_session_error("decide_stage_transition", id, None, &error);
+                LoopError::from(error)
+            })?;
+        Ok(session)
     }
 
     /// 控制动作校验（§6.3）：解析 → 评估 → min_rounds → Offer → 转移。

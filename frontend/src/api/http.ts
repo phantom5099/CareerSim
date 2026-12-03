@@ -53,6 +53,8 @@ function readableMessage(status: number, code: string): string {
       return '不支持的文件类型'
     case 'rate_limited':
       return '操作过于频繁，请稍后再试'
+    case 'upstream_error':
+      return '模型回复或评分暂时失败，请重试'
     case 'internal_error':
       return '服务暂时不可用，请稍后再试'
     default:

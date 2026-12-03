@@ -16,9 +16,9 @@ pub use context::{
 pub use message::Message;
 pub use role::Role;
 pub use session::{
-    ApplicationId, CompleteStageBatch, Session, SessionBinding, SessionError, SessionEvent,
-    SessionEventKind, SessionId, SessionService, SessionSummary, StageCompletion,
-    StageEvaluationRecord, StageRef, StoreSessionService, ToolStatus, TurnEndReason, TurnId,
-    UserMessageSource,
+    ApplicationId, CompleteStageBatch, PendingStageTransition, Session, SessionBinding,
+    SessionError, SessionEvent, SessionEventKind, SessionId, SessionService, SessionSummary,
+    StageCompletion, StageEvaluationRecord, StageRef, StageTransitionDecision, StoreSessionService,
+    ToolStatus, TurnEndReason, TurnId, UserMessageSource,
 };
 pub use tool::{Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};

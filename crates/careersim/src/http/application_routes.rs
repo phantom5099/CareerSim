@@ -1,13 +1,15 @@
-//! 投递 HTTP 路由：列表、详情、当前阶段、创建与客户端阶段推进。
+//! 投递与面试阶段 HTTP 路由：列表、详情、创建、面试回合、评分展示与下一阶段接受/拒绝。
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use tower_http::limit::RequestBodyLimitLayer;
 use uuid::Uuid;
 
 use super::{
@@ -17,14 +19,30 @@ use super::{
     router::AppState,
 };
 use crate::{
-    agent::session::{ApplicationId, SessionBinding, SessionEventKind, SessionService},
+    agent::session::{ApplicationId, SessionBinding, SessionService},
     application::{
-        ApplicationError, ApplicationStatus, CreateApplicationInput, OfferResponseStatus, OfferView,
+        ApplicationError, ApplicationStatus, ApplicationView, CreateApplicationInput,
+        OfferResponseStatus, OfferView, PendingStageTransitionView,
     },
     catalog::model::JobId,
-    pipeline::model::{StageKind, StageOutcome},
+    interview::{InterviewError, InterviewView},
+    pipeline::model::StageKind,
     resume::model::ResumeId,
 };
+
+const BODY_LIMIT_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests;
+
+/// 请求 Future 被取消（客户端断开连接）时自动取消底层模型与工具调用。
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -41,11 +59,28 @@ pub fn router() -> Router<AppState> {
             "/api/v1/applications/{applicationId}/advance",
             post(advance_application),
         )
+        .route(
+            "/api/v1/applications/{applicationId}/decline",
+            post(decline_application),
+        )
+        .route(
+            "/api/v1/applications/{applicationId}/interview",
+            get(get_interview),
+        )
+        .route(
+            "/api/v1/applications/{applicationId}/interview/start",
+            post(start_interview_stage),
+        )
+        .route(
+            "/api/v1/applications/{applicationId}/interview/turns",
+            post(submit_interview_turn),
+        )
         .route("/api/v1/offers", get(list_offers))
         .route(
             "/api/v1/offers/{applicationId}/respond",
             post(respond_to_offer),
         )
+        .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES))
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +90,19 @@ struct ApplicationStageResponse {
     kind: String,
     title: String,
     state: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingStageTransitionResponse {
+    from_position: u16,
+    from_kind: String,
+    next_stage_position: u16,
+    next_stage_kind: String,
+    next_stage_title: String,
+    score: u8,
+    pass_score: u8,
+    summary: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,8 +117,86 @@ struct ApplicationResponse {
     applied_at: String,
     status: String,
     current_stage: String,
+    current_stage_position: u32,
     stages: Vec<ApplicationStageResponse>,
     next_action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_transition: Option<PendingStageTransitionResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InterviewStageResponse {
+    position: u16,
+    kind: String,
+    title: String,
+    role: String,
+    min_rounds: u8,
+    max_rounds: u8,
+    pass_score: u8,
+    focus: Vec<String>,
+    user_rounds: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InterviewMessageResponse {
+    seq: u64,
+    turn_id: u64,
+    role: &'static str,
+    content: String,
+    at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DimensionEvaluationResponse {
+    key: String,
+    label: String,
+    weight: u16,
+    score: u8,
+    note: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StageOfferSummaryResponse {
+    base_salary: u32,
+    months: u8,
+    bonus: String,
+    city: String,
+    issued_at: String,
+    deadline: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StageEvaluationResponse {
+    total: u8,
+    pass_score: u8,
+    passed: bool,
+    summary: String,
+    dimensions: Vec<DimensionEvaluationResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offer: Option<StageOfferSummaryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InterviewResponse {
+    application: ApplicationResponse,
+    stage: InterviewStageResponse,
+    messages: Vec<InterviewMessageResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evaluation: Option<StageEvaluationResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_transition: Option<PendingStageTransitionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<&'static str>,
+    needs_opening: bool,
+    is_review: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +230,18 @@ struct CreateApplicationRequest {
     resume_id: Uuid,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InterviewQuery {
+    position: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitTurnRequest {
+    content: String,
+}
+
 impl From<ApplicationError> for ApiError {
     fn from(error: ApplicationError) -> Self {
         match error {
@@ -127,6 +265,38 @@ impl From<ApplicationError> for ApiError {
     }
 }
 
+impl From<InterviewError> for ApiError {
+    fn from(error: InterviewError) -> Self {
+        match error {
+            InterviewError::NotFound => ApiError::not_found("application resource not found"),
+            InterviewError::SessionBusy => {
+                ApiError::conflict("interview session is currently processing another request")
+            }
+            InterviewError::InvalidInput(reason) => {
+                ApiError::validation_fields(reason, vec!["content".to_owned()])
+            }
+            InterviewError::InvalidState(reason) => {
+                ApiError::validation_fields(reason, vec!["application".to_owned()])
+            }
+            InterviewError::Cancelled => {
+                ApiError::conflict("interview request was cancelled before completion")
+            }
+            InterviewError::TurnFailed(reason) => {
+                tracing::warn!(error_kind = "llm_turn", error = %reason, "interview turn failed");
+                ApiError::upstream_error("model response or evaluation failed")
+            }
+            InterviewError::Backend { message, source } => {
+                tracing::error!(
+                    error_kind = "backend",
+                    error = %render_backend_chain(&message, source.as_deref()),
+                    "interview backend error"
+                );
+                ApiError::internal_error()
+            }
+        }
+    }
+}
+
 fn session_error(error: crate::agent::session::SessionError) -> ApiError {
     tracing::error!(error_kind = "session", error = %error, "application session error");
     ApiError::internal_error()
@@ -135,7 +305,12 @@ fn session_error(error: crate::agent::session::SessionError) -> ApiError {
 fn stage_state(status: ApplicationStatus, position: u16, current: u32) -> &'static str {
     if status == ApplicationStatus::Rejected && u32::from(position) == current {
         "failed"
-    } else if u32::from(position) < current {
+    } else if u32::from(position) < current
+        || (matches!(
+            status,
+            ApplicationStatus::Withdrawn | ApplicationStatus::Offer
+        ) && u32::from(position) == current)
+    {
         "done"
     } else if u32::from(position) == current {
         "current"
@@ -144,32 +319,49 @@ fn stage_state(status: ApplicationStatus, position: u16, current: u32) -> &'stat
     }
 }
 
-fn next_action(kind: StageKind, title: &str, status: ApplicationStatus) -> String {
+fn next_action(
+    kind: StageKind,
+    title: &str,
+    status: ApplicationStatus,
+    pending_transition: Option<&PendingStageTransitionView>,
+) -> String {
     match status {
         ApplicationStatus::Offer => "Offer 已发出 · 请在截止日前答复".to_owned(),
         ApplicationStatus::Rejected => "流程结束 · 可查看面试复盘".to_owned(),
-        ApplicationStatus::Withdrawn => "投递已撤回".to_owned(),
-        ApplicationStatus::Active => match kind {
-            StageKind::HrScreen => "等待 HR 初筛结果".to_owned(),
-            StageKind::Exam => "等待在线笔试安排".to_owned(),
-            _ => format!("进入{title} · 等待安排"),
-        },
+        ApplicationStatus::Withdrawn => "已拒绝下一流程 · 投递已结束".to_owned(),
+        ApplicationStatus::Active => {
+            if let Some(pending) = pending_transition {
+                return format!(
+                    "已通过本轮评估（{} 分）· 请选择接受或拒绝进入{}",
+                    pending.score, pending.next_stage_title
+                );
+            }
+            match kind {
+                StageKind::HrScreen => "进入简历初筛 · 等待开始对话".to_owned(),
+                StageKind::Exam => "进入在线笔试 · 等待开始作答".to_owned(),
+                StageKind::Offer => "进入 Offer 沟通 · 等待协商条件".to_owned(),
+                _ => format!("进入{title} · 等待开始面试"),
+            }
+        }
     }
 }
 
-fn session_has_offer_terms(session: &crate::agent::session::Session) -> bool {
-    session.events.iter().any(|event| {
-        matches!(
-            event.kind,
-            SessionEventKind::StageCompleted {
-                outcome: StageOutcome::OfferPending { .. },
-                ..
-            }
-        )
-    })
+fn to_pending_transition_response(
+    pending: PendingStageTransitionView,
+) -> PendingStageTransitionResponse {
+    PendingStageTransitionResponse {
+        from_position: pending.from_position,
+        from_kind: pending.from_kind.as_str().to_owned(),
+        next_stage_position: pending.next_stage_position,
+        next_stage_kind: pending.next_stage_kind.as_str().to_owned(),
+        next_stage_title: pending.next_stage_title,
+        score: pending.score,
+        pass_score: pending.pass_score,
+        summary: pending.summary,
+    }
 }
 
-fn to_response(view: crate::application::ApplicationView) -> Result<ApplicationResponse, ApiError> {
+fn to_response(view: ApplicationView) -> Result<ApplicationResponse, ApiError> {
     let current = view
         .stages
         .iter()
@@ -189,6 +381,12 @@ fn to_response(view: crate::application::ApplicationView) -> Result<ApplicationR
             ),
         })
         .collect();
+    let action = next_action(
+        current.kind,
+        &current.title,
+        view.application.status,
+        view.pending_transition.as_ref(),
+    );
     Ok(ApplicationResponse {
         id: view.application.id.into_uuid().to_string(),
         company_id: view.company_id.into_uuid().to_string(),
@@ -201,8 +399,68 @@ fn to_response(view: crate::application::ApplicationView) -> Result<ApplicationR
         applied_at: format_timestamp(view.application.created_at),
         status: view.application.status.as_str().to_owned(),
         current_stage: current.kind.as_str().to_owned(),
+        current_stage_position: view.application.stage_position,
         stages,
-        next_action: next_action(current.kind, &current.title, view.application.status),
+        next_action: action,
+        score: view.latest_score,
+        pending_transition: view.pending_transition.map(to_pending_transition_response),
+    })
+}
+
+fn to_interview_response(view: InterviewView) -> Result<InterviewResponse, ApiError> {
+    Ok(InterviewResponse {
+        application: to_response(view.application)?,
+        stage: InterviewStageResponse {
+            position: view.stage.position,
+            kind: view.stage.kind.as_str().to_owned(),
+            title: view.stage.title,
+            role: view.stage.role.as_str().to_owned(),
+            min_rounds: view.stage.min_rounds,
+            max_rounds: view.stage.max_rounds,
+            pass_score: view.stage.pass_score,
+            focus: view.stage.focus,
+            user_rounds: view.stage.user_rounds,
+        },
+        messages: view
+            .messages
+            .into_iter()
+            .map(|msg| InterviewMessageResponse {
+                seq: msg.seq,
+                turn_id: msg.turn_id,
+                role: msg.role.as_str(),
+                content: msg.content,
+                at: format_timestamp(msg.at),
+            })
+            .collect(),
+        evaluation: view.evaluation.map(|eval| StageEvaluationResponse {
+            total: eval.total,
+            pass_score: eval.pass_score,
+            passed: eval.passed,
+            summary: eval.summary,
+            dimensions: eval
+                .dimensions
+                .into_iter()
+                .map(|dim| DimensionEvaluationResponse {
+                    key: dim.key,
+                    label: dim.label,
+                    weight: dim.weight,
+                    score: dim.score,
+                    note: dim.note,
+                })
+                .collect(),
+            offer: eval.offer.map(|offer| StageOfferSummaryResponse {
+                base_salary: offer.base_salary,
+                months: offer.months,
+                bonus: offer.bonus,
+                city: offer.city,
+                issued_at: format_timestamp(offer.issued_at),
+                deadline: offer.deadline.to_string(),
+            }),
+        }),
+        pending_transition: view.pending_transition.map(to_pending_transition_response),
+        decision: view.decision.map(|decision| decision.as_str()),
+        needs_opening: view.needs_opening,
+        is_review: view.is_review,
     })
 }
 
@@ -332,48 +590,72 @@ async fn advance_application(
     auth: AuthContext,
     Path(application_id): Path<Uuid>,
 ) -> Result<Json<ApplicationResponse>, ApiError> {
-    let view = state
-        .application
-        .get_view(auth.user_id, ApplicationId::from_uuid(application_id))
-        .await?;
-    if view.application.status != ApplicationStatus::Active {
-        return Ok(Json(to_response(view)?));
-    }
-    let current_index = view
-        .stages
-        .iter()
-        .position(|stage| u32::from(stage.position) == view.application.stage_position)
-        .ok_or_else(ApiError::internal_error)?;
-    let (status, next_position) = match view.stages.get(current_index + 1) {
-        Some(next) => (ApplicationStatus::Active, u32::from(next.position)),
-        None => {
-            let session = state
-                .sessions
-                .load(view.application.session_id)
-                .await
-                .map_err(session_error)?;
-            if !session_has_offer_terms(&session) {
-                return Err(ApiError::validation_fields(
-                    "offer terms are not persisted for this application",
-                    vec!["application".to_owned()],
-                ));
-            }
-            (ApplicationStatus::Offer, view.application.stage_position)
-        }
-    };
-    state
-        .application
-        .update_progress(
-            auth.user_id,
-            ApplicationId::from_uuid(application_id),
-            status,
-            next_position,
-            Utc::now(),
-        )
-        .await?;
     let updated = state
-        .application
-        .get_view(auth.user_id, ApplicationId::from_uuid(application_id))
+        .interview
+        .decide_stage_transition(&auth.user, ApplicationId::from_uuid(application_id), true)
         .await?;
     Ok(Json(to_response(updated)?))
+}
+
+async fn decline_application(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(application_id): Path<Uuid>,
+) -> Result<Json<ApplicationResponse>, ApiError> {
+    let updated = state
+        .interview
+        .decide_stage_transition(&auth.user, ApplicationId::from_uuid(application_id), false)
+        .await?;
+    Ok(Json(to_response(updated)?))
+}
+
+async fn get_interview(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(application_id): Path<Uuid>,
+    Query(query): Query<InterviewQuery>,
+) -> Result<Json<InterviewResponse>, ApiError> {
+    let view = state
+        .interview
+        .get_interview(
+            &auth.user,
+            ApplicationId::from_uuid(application_id),
+            query.position,
+        )
+        .await?;
+    Ok(Json(to_interview_response(view)?))
+}
+
+async fn start_interview_stage(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(application_id): Path<Uuid>,
+) -> Result<Json<InterviewResponse>, ApiError> {
+    let cancel = CancellationToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
+    let view = state
+        .interview
+        .start_stage(&auth.user, ApplicationId::from_uuid(application_id), cancel)
+        .await?;
+    Ok(Json(to_interview_response(view)?))
+}
+
+async fn submit_interview_turn(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(application_id): Path<Uuid>,
+    Json(request): Json<SubmitTurnRequest>,
+) -> Result<Json<InterviewResponse>, ApiError> {
+    let cancel = CancellationToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
+    let view = state
+        .interview
+        .submit_turn(
+            &auth.user,
+            ApplicationId::from_uuid(application_id),
+            request.content,
+            cancel,
+        )
+        .await?;
+    Ok(Json(to_interview_response(view)?))
 }

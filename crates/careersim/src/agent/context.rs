@@ -82,6 +82,8 @@ pub struct PriorStageSummary {
 pub struct BuildOptions {
     /// 输入预算（估算 token）；`None` 表示不限制。
     pub max_prompt_tokens: Option<usize>,
+    /// 本次请求是否处于强制评估轮；为 true 时在尾部提示模型立即调用 `complete_stage`。
+    pub evaluation_mode: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -185,6 +187,38 @@ impl DefaultContextBuilder {
             "轮次规则：本阶段至少 {} 轮、至多 {} 轮对话；每条用户消息末尾附有“系统提示：”开头的轮次注，标注当前轮次。达到条件后必须调用 complete_stage 提交阶段结论。",
             stage.min_rounds, stage.max_rounds
         );
+        if stage.kind == StageKind::Offer {
+            prompt.push_str("\n## Offer 授权策略\n");
+            let city = ctx.offer_policy.city.trim();
+            if !city.is_empty() {
+                let _ = writeln!(prompt, "- 工作城市：{city}");
+            }
+            match (ctx.offer_policy.salary_min, ctx.offer_policy.salary_max) {
+                (Some(min), Some(max)) => {
+                    let _ = writeln!(prompt, "- 月度基本薪资区间：{min}..={max} 元/月");
+                }
+                (Some(min), None) => {
+                    let _ = writeln!(prompt, "- 月度基本薪资下限：不低于 {min} 元/月");
+                }
+                (None, Some(max)) => {
+                    let _ = writeln!(prompt, "- 月度基本薪资上限：不超过 {max} 元/月");
+                }
+                (None, None) => {
+                    prompt.push_str("- 月度基本薪资：无固定上下限约束\n");
+                }
+            }
+            match ctx.offer_policy.months {
+                Some(months) => {
+                    let _ = writeln!(prompt, "- 合同月数要求：必须为 {months} 薪");
+                }
+                None => {
+                    prompt.push_str("- 合同月数要求：12..=24 薪\n");
+                }
+            }
+            prompt.push_str(
+                "调用 complete_stage 时必须提供符合上述授权策略的 offer 字段（baseSalary、months、bonus）。\n",
+            );
+        }
 
         prompt.push_str("\n## 公司\n");
         let _ = writeln!(prompt, "{}", ctx.brief.company.name);
@@ -222,7 +256,12 @@ impl DefaultContextBuilder {
     }
 
     /// 当前阶段消息投影：仅当前阶段；用户消息附轮次注；工具结果成对补齐。
-    fn project_messages(&self, session: &Session, ctx: &TurnContext) -> Vec<Message> {
+    fn project_messages(
+        &self,
+        session: &Session,
+        ctx: &TurnContext,
+        evaluation_mode: bool,
+    ) -> Vec<Message> {
         let start = stage_started_at(session);
         let mut messages = Vec::new();
         let mut user_round = 0usize;
@@ -230,10 +269,20 @@ impl DefaultContextBuilder {
         let mut index = start;
         while index < session.events.len() {
             match &session.events[index].kind {
-                SessionEventKind::UserMessage { content, .. } => {
-                    user_round += 1;
-                    let content = format!("{content}\n\n{}", round_note(user_round, &ctx.stage));
-                    messages.push(Message::user(content));
+                SessionEventKind::UserMessage {
+                    content, source, ..
+                } => {
+                    match source {
+                        super::session::UserMessageSource::User => {
+                            user_round += 1;
+                            let content =
+                                format!("{content}\n\n{}", round_note(user_round, &ctx.stage));
+                            messages.push(Message::user(content));
+                        }
+                        super::session::UserMessageSource::System => {
+                            messages.push(Message::user(content.clone()));
+                        }
+                    }
                     index += 1;
                 }
                 SessionEventKind::AssistantMessage {
@@ -270,10 +319,16 @@ impl DefaultContextBuilder {
                 | SessionEventKind::SessionMeta { .. }
                 | SessionEventKind::TurnStarted { .. }
                 | SessionEventKind::TurnEnded { .. }
-                | SessionEventKind::StageCompleted { .. } => {
+                | SessionEventKind::StageCompleted { .. }
+                | SessionEventKind::StageTransitionDecided { .. } => {
                     index += 1;
                 }
             }
+        }
+        if evaluation_mode && let Some(Message::User { content }) = messages.last_mut() {
+            content.push_str(
+                "\n系统提示：本阶段已达到最大轮次，请立即调用 complete_stage 提交评分与总结，不要继续提问。",
+            );
         }
         messages
     }
@@ -309,7 +364,7 @@ impl ContextBuilder for DefaultContextBuilder {
         let mut company_description = ctx.brief.company.description.clone();
         let mut resume_summary = ctx.brief.resume.summary.clone();
 
-        let mut messages = self.project_messages(session, ctx);
+        let mut messages = self.project_messages(session, ctx, opts.evaluation_mode);
         let mut system =
             self.render_system(ctx, &job_description, &company_description, &resume_summary);
 

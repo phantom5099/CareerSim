@@ -404,7 +404,14 @@ async fn evaluation_succeeds_and_appends_batch_in_order() {
     );
 
     let session = harness.sessions.load(session.id).await.unwrap();
-    assert_eq!(session.current_stage, stage_ref("offer", StageKind::Offer));
+    assert_eq!(session.current_stage, initial());
+    assert!(session.stage_completed);
+    let pending = session
+        .pending_transition
+        .as_ref()
+        .expect("passed non-final stage should enter pending decision");
+    assert_eq!(pending.next_stage_position, position_for_test("offer"));
+    assert_eq!(pending.next_stage_kind, StageKind::Offer);
     assert_eq!(
         turn_kinds(&session, TurnId(1)),
         vec![
@@ -518,7 +525,14 @@ async fn invalid_output_consumes_one_repair_then_succeeds() {
     assert_eq!(result.steps, 2);
 
     let session = harness.sessions.load(session.id).await.unwrap();
-    assert_eq!(session.current_stage, stage_ref("offer", StageKind::Offer));
+    assert_eq!(session.current_stage, initial());
+    assert!(session.stage_completed);
+    let pending = session
+        .pending_transition
+        .as_ref()
+        .expect("passed non-final stage should enter pending decision");
+    assert_eq!(pending.next_stage_position, position_for_test("offer"));
+    assert_eq!(pending.next_stage_kind, StageKind::Offer);
     assert!(session.events.iter().any(|event| matches!(
         &event.kind,
         SessionEventKind::ToolResult {
@@ -983,4 +997,138 @@ async fn model_error_keeps_partial_events() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn opening_turn_generates_first_question_once_and_is_idempotent() {
+    let harness = harness(vec![reply("你好，请先简单介绍一下你自己和求职意向。")]);
+    let session = harness.sessions.create(binding(), initial()).await.unwrap();
+    let ctx = turn_ctx(pipeline(1, 2), "hr_screen");
+
+    let first = harness
+        .agent
+        .run_opening_turn(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("first opening should run");
+    assert_eq!(first.reason, TurnEndReason::Done);
+    assert_eq!(first.output, "你好，请先简单介绍一下你自己和求职意向。");
+
+    let second = harness
+        .agent
+        .run_opening_turn(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(second.is_none());
+
+    let requests = harness.llm.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].tools.is_empty());
+
+    let loaded = harness.sessions.load(session.id).await.unwrap();
+    assert_eq!(crate::agent::session::user_round_in_stage(&loaded), 0);
+    assert_eq!(crate::agent::session::assistant_count_in_stage(&loaded), 1);
+}
+
+#[tokio::test]
+async fn empty_opening_response_does_not_consume_dialogue_round() {
+    let harness = harness(vec![reply("   "), reply("请介绍一个你主导的项目。")]);
+    let session = harness.sessions.create(binding(), initial()).await.unwrap();
+    let ctx = turn_ctx(pipeline(1, 2), "hr_screen");
+
+    let failed = harness
+        .agent
+        .run_opening_turn(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("empty opening should return error turn");
+    assert_eq!(failed.reason, TurnEndReason::Error);
+
+    let retried = harness
+        .agent
+        .run_opening_turn(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("retry opening should succeed");
+    assert_eq!(retried.reason, TurnEndReason::Done);
+
+    let loaded = harness.sessions.load(session.id).await.unwrap();
+    assert_eq!(crate::agent::session::assistant_count_in_stage(&loaded), 1);
+}
+
+#[tokio::test]
+async fn evaluation_mode_repairs_plain_text_then_completes_stage() {
+    let harness = harness(vec![
+        reply("第一问：请介绍你的项目。"),
+        reply("好的，我再追问一句……"),
+        tool_reply("call_eval", "complete_stage", &valid_args()),
+    ]);
+    let session = harness.sessions.create(binding(), initial()).await.unwrap();
+    let ctx = turn_ctx(pipeline(1, 1), "hr_screen");
+
+    harness
+        .agent
+        .run_opening_turn(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // max_rounds = 1 且已有 1 条开场提问：本轮必须进入强制评估轮；模型首次误回纯文本后修复成功。
+    let result = harness
+        .agent
+        .run_turn(
+            session.id,
+            "我负责过 Rust 后端服务开发。",
+            &ctx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.reason, TurnEndReason::Done);
+    assert_eq!(result.steps, 2);
+    assert!(result.stage_completion.is_some());
+}
+
+#[tokio::test]
+async fn completed_stage_rejects_new_turn_until_accepted() {
+    let harness = harness(vec![
+        tool_reply("call_eval", "complete_stage", &valid_args()),
+        reply("欢迎进入 Offer 沟通，请问你的期望薪资是？"),
+    ]);
+    let session = harness.sessions.create(binding(), initial()).await.unwrap();
+    let pipe = pipeline(1, 4);
+    let hr_ctx = turn_ctx(pipe.clone(), "hr_screen");
+
+    harness
+        .agent
+        .run_turn(session.id, "你好", &hr_ctx, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let blocked = harness
+        .agent
+        .run_turn(session.id, "继续聊", &hr_ctx, CancellationToken::new())
+        .await;
+    assert!(matches!(blocked, Err(LoopError::StageAlreadyCompleted)));
+
+    harness
+        .agent
+        .decide_stage_transition(
+            session.id,
+            crate::agent::StageTransitionDecision::Accepted {
+                next_stage_position: position_for_test("offer"),
+                next_stage_kind: StageKind::Offer,
+            },
+        )
+        .await
+        .unwrap();
+
+    let offer_ctx = turn_ctx(pipe, "offer");
+    let next = harness
+        .agent
+        .run_turn(session.id, "期望 20k", &offer_ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(next.reason, TurnEndReason::Done);
+    assert_eq!(next.output, "欢迎进入 Offer 沟通，请问你的期望薪资是？");
 }

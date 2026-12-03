@@ -10,16 +10,20 @@ use tracing::instrument;
 
 use super::{
     model::{
-        Application, ApplicationError, ApplicationId, ApplicationStageView, ApplicationStatus,
-        ApplicationView, OfferResponseStatus, OfferView,
+        Application, ApplicationContext, ApplicationError, ApplicationId, ApplicationStageView,
+        ApplicationStatus, ApplicationView, OfferResponseStatus, OfferView,
+        PendingStageTransitionView,
     },
     store::{ApplicationStore, CreateApplicationRecord},
 };
 use crate::{
     account::model::UserId,
-    agent::session::{SessionId, StageRef},
-    catalog::model::{CompanyId, JobId, PipelineId},
-    pipeline::model::{OfferTerms, StageKind},
+    agent::session::{SessionEventKind, SessionId, StageRef},
+    catalog::model::{CompanyId, JobId, JobType, PipelineId},
+    pipeline::{
+        model::{OfferTerms, PipelineDefinition, StageDefinition, StageKind, StageOutcome},
+        rubric::EvaluationRubric,
+    },
     resume::model::ResumeId,
 };
 
@@ -98,25 +102,90 @@ fn application_from_row(row: &sqlx::postgres::PgRow) -> Result<Application, Appl
 const LIST_APPLICATION_VIEWS_SQL: &str = "SELECT a.id, a.user_id, a.job_id, a.resume_id, a.session_id, a.status, a.stage_position, a.created_at, a.updated_at, \
     a.offer_response_status, \
     c.id AS company_id, \
-    j.title AS job_title, r.title AS resume_title, j.pipeline_id \
+    j.title AS job_title, r.title AS resume_title, j.pipeline_id, \
+    latest_stage_event.kind AS last_stage_event, \
+    latest_eval.total AS latest_score \
     FROM applications a \
     JOIN jobs j ON j.id = a.job_id AND j.deleted_at IS NULL \
     JOIN recruitment_projects p ON p.id = j.project_id AND p.deleted_at IS NULL \
     JOIN companies c ON c.id = p.company_id AND c.deleted_at IS NULL \
     LEFT JOIN resumes r ON r.id = a.resume_id \
+    LEFT JOIN LATERAL ( \
+        SELECT e.kind \
+        FROM session_events e \
+        WHERE e.session_id = a.session_id \
+          AND e.kind->>'type' IN ('stage_completed', 'stage_transition_decided') \
+        ORDER BY e.seq DESC \
+        LIMIT 1 \
+    ) latest_stage_event ON TRUE \
+    LEFT JOIN LATERAL ( \
+        SELECT (e.kind->'evaluation'->>'total')::integer AS total \
+        FROM session_events e \
+        WHERE e.session_id = a.session_id \
+          AND e.kind->>'type' = 'stage_completed' \
+        ORDER BY e.seq DESC \
+        LIMIT 1 \
+    ) latest_eval ON TRUE \
     WHERE a.user_id = $1 ORDER BY a.updated_at DESC, a.id DESC";
 const GET_APPLICATION_VIEW_SQL: &str = "SELECT a.id, a.user_id, a.job_id, a.resume_id, a.session_id, a.status, a.stage_position, a.created_at, a.updated_at, \
     a.offer_response_status, \
     c.id AS company_id, \
-    j.title AS job_title, r.title AS resume_title, j.pipeline_id \
+    j.title AS job_title, r.title AS resume_title, j.pipeline_id, \
+    latest_stage_event.kind AS last_stage_event, \
+    latest_eval.total AS latest_score \
     FROM applications a \
     JOIN jobs j ON j.id = a.job_id AND j.deleted_at IS NULL \
     JOIN recruitment_projects p ON p.id = j.project_id AND p.deleted_at IS NULL \
     JOIN companies c ON c.id = p.company_id AND c.deleted_at IS NULL \
     LEFT JOIN resumes r ON r.id = a.resume_id \
+    LEFT JOIN LATERAL ( \
+        SELECT e.kind \
+        FROM session_events e \
+        WHERE e.session_id = a.session_id \
+          AND e.kind->>'type' IN ('stage_completed', 'stage_transition_decided') \
+        ORDER BY e.seq DESC \
+        LIMIT 1 \
+    ) latest_stage_event ON TRUE \
+    LEFT JOIN LATERAL ( \
+        SELECT (e.kind->'evaluation'->>'total')::integer AS total \
+        FROM session_events e \
+        WHERE e.session_id = a.session_id \
+          AND e.kind->>'type' = 'stage_completed' \
+        ORDER BY e.seq DESC \
+        LIMIT 1 \
+    ) latest_eval ON TRUE \
     WHERE a.id = $1 AND a.user_id = $2";
-const LIST_PIPELINE_STAGES_SQL: &str =
-    "SELECT position, kind, title FROM pipeline_stages WHERE pipeline_id = $1 ORDER BY position";
+const GET_APPLICATION_CONTEXT_SQL: &str = "SELECT a.id, a.user_id, a.job_id, a.resume_id, a.session_id, a.status, a.stage_position, a.created_at, a.updated_at, \
+    a.offer_response_status, \
+    c.id AS company_id, c.name AS company_name, c.description AS company_description, \
+    j.title AS job_title, j.city AS job_city, j.job_type, j.description AS job_description, \
+    j.salary_min, j.salary_max, j.salary_months, \
+    r.title AS resume_title, j.pipeline_id, \
+    latest_stage_event.kind AS last_stage_event, \
+    latest_eval.total AS latest_score \
+    FROM applications a \
+    JOIN jobs j ON j.id = a.job_id AND j.deleted_at IS NULL \
+    JOIN recruitment_projects p ON p.id = j.project_id AND p.deleted_at IS NULL \
+    JOIN companies c ON c.id = p.company_id AND c.deleted_at IS NULL \
+    LEFT JOIN resumes r ON r.id = a.resume_id \
+    LEFT JOIN LATERAL ( \
+        SELECT e.kind \
+        FROM session_events e \
+        WHERE e.session_id = a.session_id \
+          AND e.kind->>'type' IN ('stage_completed', 'stage_transition_decided') \
+        ORDER BY e.seq DESC \
+        LIMIT 1 \
+    ) latest_stage_event ON TRUE \
+    LEFT JOIN LATERAL ( \
+        SELECT (e.kind->'evaluation'->>'total')::integer AS total \
+        FROM session_events e \
+        WHERE e.session_id = a.session_id \
+          AND e.kind->>'type' = 'stage_completed' \
+        ORDER BY e.seq DESC \
+        LIMIT 1 \
+    ) latest_eval ON TRUE \
+    WHERE a.id = $1 AND a.user_id = $2";
+const LIST_PIPELINE_STAGES_SQL: &str = "SELECT position, kind, title, min_rounds, max_rounds, rubric FROM pipeline_stages WHERE pipeline_id = $1 ORDER BY position";
 const LIST_OFFER_VIEWS_SQL: &str = "SELECT a.id, a.job_id, a.resume_id, a.offer_response_status, \
     c.id AS company_id, j.title AS job_title, r.title AS resume_title, \
     offer_event.offer_terms \
@@ -162,9 +231,9 @@ const INITIAL_STAGE_SQL: &str = "SELECT ps.position, ps.kind FROM jobs j \
       AND (c.is_seed OR NOT c.is_private OR c.owner_user_id = $2) \
     ORDER BY ps.position LIMIT 1 FOR SHARE";
 
-fn stage_view_from_row(
+fn stage_definition_from_row(
     row: &sqlx::postgres::PgRow,
-) -> Result<ApplicationStageView, ApplicationError> {
+) -> Result<StageDefinition, ApplicationError> {
     let position: i16 = row
         .try_get("position")
         .map_err(|error| backend("read application stage", error))?;
@@ -175,33 +244,141 @@ fn stage_view_from_row(
         .map_err(|error| backend("read application stage", error))?;
     let kind = serde_json::from_value::<StageKind>(json!(kind))
         .map_err(|error| ApplicationError::InvalidState(error.to_string()))?;
-    Ok(ApplicationStageView {
+    let min_rounds: i16 = row
+        .try_get("min_rounds")
+        .map_err(|error| backend("read application stage", error))?;
+    let max_rounds: i16 = row
+        .try_get("max_rounds")
+        .map_err(|error| backend("read application stage", error))?;
+    let rubric_value: Value = row
+        .try_get("rubric")
+        .map_err(|error| backend("read application stage", error))?;
+    let rubric: EvaluationRubric = serde_json::from_value(rubric_value).map_err(|error| {
+        ApplicationError::InvalidState(format!("invalid stage rubric: {error}"))
+    })?;
+    Ok(StageDefinition {
         position,
         kind,
         title: row
             .try_get("title")
             .map_err(|error| backend("read application stage", error))?,
+        min_rounds: u8::try_from(min_rounds)
+            .map_err(|_| ApplicationError::InvalidState("invalid min_rounds".to_owned()))?,
+        max_rounds: u8::try_from(max_rounds)
+            .map_err(|_| ApplicationError::InvalidState("invalid max_rounds".to_owned()))?,
+        rubric,
     })
+}
+
+async fn load_pipeline_definition(
+    pool: &PgPool,
+    pipeline_id: PipelineId,
+) -> Result<PipelineDefinition, ApplicationError> {
+    let rows = sqlx::query(LIST_PIPELINE_STAGES_SQL)
+        .bind(pipeline_id.into_uuid())
+        .fetch_all(pool)
+        .await
+        .map_err(|error| backend("list application stages", error))?;
+    let stages = rows
+        .iter()
+        .map(stage_definition_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    PipelineDefinition::parse(stages)
+        .map_err(|error| ApplicationError::InvalidState(format!("invalid job pipeline: {error}")))
+}
+
+fn stage_views_from_pipeline(pipeline: &PipelineDefinition) -> Vec<ApplicationStageView> {
+    pipeline
+        .stages()
+        .iter()
+        .map(|stage| ApplicationStageView {
+            position: stage.position,
+            kind: stage.kind,
+            title: stage.title.clone(),
+            pass_score: stage.rubric.pass_score.value(),
+        })
+        .collect()
 }
 
 async fn load_pipeline_stages(
     pool: &PgPool,
     pipeline_id: PipelineId,
 ) -> Result<Vec<ApplicationStageView>, ApplicationError> {
-    let rows = sqlx::query(LIST_PIPELINE_STAGES_SQL)
-        .bind(pipeline_id.into_uuid())
-        .fetch_all(pool)
-        .await
-        .map_err(|error| backend("list application stages", error))?;
-    rows.iter().map(stage_view_from_row).collect()
+    let definition = load_pipeline_definition(pool, pipeline_id).await?;
+    Ok(stage_views_from_pipeline(&definition))
+}
+
+fn pending_transition_from_event(
+    application: &Application,
+    stages: &[ApplicationStageView],
+    last_stage_event: Option<Value>,
+) -> Result<Option<PendingStageTransitionView>, ApplicationError> {
+    if application.status != ApplicationStatus::Active {
+        return Ok(None);
+    }
+    let Some(raw) = last_stage_event else {
+        return Ok(None);
+    };
+    let event: SessionEventKind = serde_json::from_value(raw).map_err(|error| {
+        ApplicationError::InvalidState(format!("invalid stage event payload: {error}"))
+    })?;
+    let SessionEventKind::StageCompleted {
+        stage_position,
+        stage_kind,
+        evaluation,
+        outcome:
+            StageOutcome::Advance {
+                next_stage_position,
+                next_stage_kind,
+            },
+        ..
+    } = event
+    else {
+        return Ok(None);
+    };
+    if u32::from(stage_position) != application.stage_position {
+        return Ok(None);
+    }
+    let pass_score = stages
+        .iter()
+        .find(|stage| stage.position == stage_position)
+        .map_or(0, |stage| stage.pass_score);
+    let next_stage_title = stages
+        .iter()
+        .find(|stage| stage.position == next_stage_position)
+        .map(|stage| stage.title.clone())
+        .unwrap_or_else(|| next_stage_kind.as_str().to_owned());
+    Ok(Some(PendingStageTransitionView {
+        from_position: stage_position,
+        from_kind: stage_kind,
+        next_stage_position,
+        next_stage_kind,
+        next_stage_title,
+        score: evaluation.total.value(),
+        pass_score,
+        summary: evaluation.summary,
+    }))
 }
 
 fn application_view_from_row(
     row: &sqlx::postgres::PgRow,
     stages: Vec<ApplicationStageView>,
 ) -> Result<ApplicationView, ApplicationError> {
+    let application = application_from_row(row)?;
+    let last_stage_event: Option<Value> = row
+        .try_get("last_stage_event")
+        .map_err(|error| backend("read application stage event", error))?;
+    let latest_score: Option<i32> = row
+        .try_get("latest_score")
+        .map_err(|error| backend("read application score", error))?;
+    let latest_score = latest_score
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| ApplicationError::InvalidState("score out of range".to_owned()))?;
+    let pending_transition =
+        pending_transition_from_event(&application, &stages, last_stage_event)?;
     Ok(ApplicationView {
-        application: application_from_row(row)?,
+        application,
         company_id: CompanyId::from_uuid(
             row.try_get("company_id")
                 .map_err(|error| backend("read application company", error))?,
@@ -213,6 +390,8 @@ fn application_view_from_row(
             .try_get("resume_title")
             .map_err(|error| backend("read application resume", error))?,
         stages,
+        latest_score,
+        pending_transition,
     })
 }
 
@@ -306,6 +485,71 @@ impl ApplicationStore for PgApplicationStore {
         );
         let stages = load_pipeline_stages(&self.pool, pipeline_id).await?;
         application_view_from_row(&row, stages)
+    }
+
+    #[instrument(name = "application.postgres.get_context", level = "debug", skip(self), fields(owner_id = ?owner, application_id = ?id))]
+    async fn get_context(
+        &self,
+        owner: UserId,
+        id: ApplicationId,
+    ) -> Result<ApplicationContext, ApplicationError> {
+        let row = sqlx::query(GET_APPLICATION_CONTEXT_SQL)
+            .bind(id.into_uuid())
+            .bind(owner.into_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| backend("get application context", error))?
+            .ok_or(ApplicationError::NotFound)?;
+        let pipeline_id = PipelineId::from_uuid(
+            row.try_get("pipeline_id")
+                .map_err(|error| backend("read application pipeline", error))?,
+        );
+        let pipeline = load_pipeline_definition(&self.pool, pipeline_id).await?;
+        let stages = stage_views_from_pipeline(&pipeline);
+        let view = application_view_from_row(&row, stages)?;
+        let job_type_raw: String = row
+            .try_get("job_type")
+            .map_err(|error| backend("read application job type", error))?;
+        let job_type = JobType::parse(&job_type_raw)
+            .ok_or_else(|| ApplicationError::InvalidState("unknown job type".to_owned()))?;
+        let salary_min: Option<i32> = row
+            .try_get("salary_min")
+            .map_err(|error| backend("read application salary_min", error))?;
+        let salary_max: Option<i32> = row
+            .try_get("salary_max")
+            .map_err(|error| backend("read application salary_max", error))?;
+        let salary_months: Option<i16> = row
+            .try_get("salary_months")
+            .map_err(|error| backend("read application salary_months", error))?;
+        Ok(ApplicationContext {
+            view,
+            company_name: row
+                .try_get("company_name")
+                .map_err(|error| backend("read application company name", error))?,
+            company_description: row
+                .try_get("company_description")
+                .map_err(|error| backend("read application company description", error))?,
+            job_city: row
+                .try_get("job_city")
+                .map_err(|error| backend("read application job city", error))?,
+            job_type,
+            job_description: row
+                .try_get("job_description")
+                .map_err(|error| backend("read application job description", error))?,
+            salary_min: salary_min
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| ApplicationError::InvalidState("negative salary_min".to_owned()))?,
+            salary_max: salary_max
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| ApplicationError::InvalidState("negative salary_max".to_owned()))?,
+            salary_months: salary_months
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| ApplicationError::InvalidState("invalid salary_months".to_owned()))?,
+            pipeline,
+        })
     }
 
     #[instrument(name = "application.postgres.list_offer_views", level = "debug", skip(self), fields(owner_id = ?owner))]

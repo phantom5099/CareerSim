@@ -11,6 +11,7 @@ src/
 ├── application/         # 岗位投递与 Application/Session 关联
 ├── catalog/             # 公司、项目、流程模板与岗位
 ├── resume/              # 简历、附件与解析
+├── interview/           # 面试阶段编排、上下文简报与推进决策
 ├── http/                # HTTP 路由、鉴权和错误映射
 ├── agent/               # Session、事件、回合、上下文和工具
 ├── pipeline/            # 纯流程领域模型与校验
@@ -23,8 +24,8 @@ src/
 ## 2. 跨模块依赖
 
 - `main → app`。`app` 负责配置、连接池、迁移、适配器、Router 和服务装配。
-- `http → account/catalog/resume/application service`。HTTP 不直接依赖 PostgreSQL 适配器。
-- `account` 不依赖其他业务模块。`catalog` 可使用账户 ID 和 pipeline 领域类型。`resume` 使用账户 ID。`application` 使用岗位、简历和 Session ID。
+- `http → account/catalog/resume/application/interview service`。HTTP 不直接依赖 PostgreSQL 适配器。
+- `account` 不依赖其他业务模块。`catalog` 可使用账户 ID 和 pipeline 领域类型。`resume` 使用账户 ID。`application` 使用岗位、简历和 Session ID。`interview` 组合 `application`、`resume`、`agent` 与 `pipeline`，并使用 `account`、`catalog` 领域类型完成阶段编排，不被其他业务模块反向依赖。
 - `agent` 只依赖上下文、阶段、角色、工具和 `llm` 端口。`llm` 只依赖消息和工具数据形状，不引用 AgentLoop 或具体存储实现。
 - `pipeline` 无业务依赖。`store` 不依赖 agent 领域类型，只处理不透明事件 JSON 和存储状态。
 - 发现新的双向依赖时先调整边界，不新增无职责的共享模块。
@@ -45,7 +46,7 @@ src/
 ## 5. 测试与变更落点
 
 - 跨模块测试装配在 `src/testing.rs`。模块单测放各模块 `tests.rs`，集成测试放 crate 的 `tests/`。
-- 改账户能力看 `account/`，改投递持久化看 `application/`，改流程模板和岗位看 `catalog/`，改简历看 `resume/`，改 HTTP 看 `http/`，改回合和事件看 `agent/`、`store/`，改评分和流程校验看 `pipeline/`，改模型供应商看 `llm/`。
+- 改账户能力看 `account/`，改投递持久化看 `application/`，改流程模板和岗位看 `catalog/`，改简历看 `resume/`，改面试编排与阶段推进决策看 `interview/`，改 HTTP 看 `http/`，改回合和事件看 `agent/`、`store/`，改评分和流程校验看 `pipeline/`，改模型供应商看 `llm/`。
 - 迁移只增不改，表结构或事件语义变化必须同步检查旧数据读取和完整性校验。
 - 验证命令以仓库根 `AGENTS.md` 和 CI workflow 为准。本文件不维护第二份命令清单。
 

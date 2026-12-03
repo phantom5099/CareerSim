@@ -6,8 +6,8 @@ use chrono::{DateTime, Utc};
 
 use super::{
     model::{
-        Application, ApplicationError, ApplicationId, ApplicationStatus, ApplicationView,
-        CreateApplicationInput, OfferResponseStatus, OfferView,
+        Application, ApplicationContext, ApplicationError, ApplicationId, ApplicationStatus,
+        ApplicationView, CreateApplicationInput, OfferResponseStatus, OfferView,
     },
     store::{ApplicationStore, CreateApplicationRecord},
 };
@@ -35,6 +35,14 @@ impl ApplicationService {
         id: ApplicationId,
     ) -> Result<ApplicationView, ApplicationError> {
         self.store.get_view(owner, id).await
+    }
+
+    pub async fn get_context(
+        &self,
+        owner: UserId,
+        id: ApplicationId,
+    ) -> Result<ApplicationContext, ApplicationError> {
+        self.store.get_context(owner, id).await
     }
 
     pub async fn list_offer_views(

@@ -727,16 +727,31 @@ onBeforeUnmount(() => {
                   <p class="text-[0.78rem] font-medium">{{ application.jobTitle }}</p>
                   <span
                     class="border px-1.5 py-0.5 text-[0.6rem]"
-                    :class="statusTone[application.status]"
+                    :class="
+                      application.pendingTransition
+                        ? 'border-vermilion/60 text-vermilion'
+                        : statusTone[application.status]
+                    "
                   >
-                    {{ APPLICATION_STATUS_LABELS[application.status] }}
+                    {{
+                      application.pendingTransition
+                        ? '评估通过 · 待决定'
+                        : APPLICATION_STATUS_LABELS[application.status]
+                    }}
                   </span>
                 </div>
                 <div class="mt-2">
                   <StageRail
                     :stages="application.stages"
                     :application-id="application.id"
-                    :active-stage="actionableStage(application)"
+                    :active-stage="
+                      application.pendingTransition ? undefined : actionableStage(application)
+                    "
+                    :active-position="
+                      application.status === 'active' && !application.pendingTransition
+                        ? application.currentStagePosition
+                        : undefined
+                    "
                     dense
                   />
                 </div>
@@ -746,7 +761,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <p v-else class="py-4 text-[0.72rem] leading-6 text-ink-faint">
-              还没有投递这家公司。选中一个岗位，流程会从 HR 初筛开始。
+              还没有投递这家公司。选中一个岗位，流程会从简历初筛开始。
             </p>
             <RouterLink
               v-if="companyApplications.length"

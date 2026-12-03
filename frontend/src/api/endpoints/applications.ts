@@ -1,12 +1,13 @@
 import { apiFetch } from '@/api/http'
 
-import type { Application, Company, Job } from '@/domain/types'
+import type { Application, Company, Job, PendingStageTransition, StageKey } from '@/domain/types'
 
 export interface ApplicationsApi {
   list(): Promise<Application[]>
-  /** resumeId + resumeTitle 一起传入：mock 与未来 HTTP 实现都不再回查简历模块。 */
+  /** resumeId + resumeTitle 一起传入：与历史调用签名一致。 */
   apply(company: Company, job: Job, resumeId: string, resumeTitle: string): Promise<Application>
   advance(id: string): Promise<Application>
+  decline(id: string): Promise<Application>
 }
 
 interface ApplicationStageDto {
@@ -16,7 +17,18 @@ interface ApplicationStageDto {
   state: 'done' | 'current' | 'pending' | 'failed'
 }
 
-interface ApplicationDto {
+export interface PendingStageTransitionDto {
+  fromPosition: number
+  fromKind: string
+  nextStagePosition: number
+  nextStageKind: string
+  nextStageTitle: string
+  score: number
+  passScore: number
+  summary: string
+}
+
+export interface ApplicationDto {
   id: string
   companyId: string
   jobId: string
@@ -26,11 +38,27 @@ interface ApplicationDto {
   appliedAt: string
   status: Application['status']
   currentStage: string
+  currentStagePosition: number
   stages: ApplicationStageDto[]
   nextAction: string
+  score?: number
+  pendingTransition?: PendingStageTransitionDto
 }
 
-function toApplication(dto: ApplicationDto): Application {
+export function toPendingTransition(dto: PendingStageTransitionDto): PendingStageTransition {
+  return {
+    fromPosition: dto.fromPosition,
+    fromKind: dto.fromKind as StageKey,
+    nextStagePosition: dto.nextStagePosition,
+    nextStageKind: dto.nextStageKind as StageKey,
+    nextStageTitle: dto.nextStageTitle,
+    score: dto.score,
+    passScore: dto.passScore,
+    summary: dto.summary,
+  }
+}
+
+export function toApplication(dto: ApplicationDto): Application {
   return {
     id: dto.id,
     companyId: dto.companyId,
@@ -40,14 +68,19 @@ function toApplication(dto: ApplicationDto): Application {
     resumeTitle: dto.resumeTitle,
     appliedAt: dto.appliedAt,
     status: dto.status,
-    currentStage: dto.currentStage as Application['currentStage'],
+    currentStage: dto.currentStage as StageKey,
+    currentStagePosition: dto.currentStagePosition,
     stages: dto.stages.map((stage) => ({
       position: stage.position,
-      key: stage.kind as Application['currentStage'],
+      key: stage.kind as StageKey,
       state: stage.state,
       note: stage.title,
     })),
     nextAction: dto.nextAction,
+    ...(dto.score !== undefined ? { score: dto.score } : {}),
+    pendingTransition: dto.pendingTransition
+      ? toPendingTransition(dto.pendingTransition)
+      : null,
   }
 }
 
@@ -72,6 +105,13 @@ export const applicationsApi: ApplicationsApi = {
 
   async advance(id: string): Promise<Application> {
     const payload = await apiFetch<ApplicationDto>(`/api/v1/applications/${id}/advance`, {
+      method: 'POST',
+    })
+    return toApplication(payload)
+  },
+
+  async decline(id: string): Promise<Application> {
+    const payload = await apiFetch<ApplicationDto>(`/api/v1/applications/${id}/decline`, {
       method: 'POST',
     })
     return toApplication(payload)
