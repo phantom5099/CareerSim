@@ -38,11 +38,7 @@ pub(crate) fn build_stage_brief(
 }
 
 pub(crate) fn build_offer_policy(app_ctx: &ApplicationContext) -> OfferPolicy {
-    let city = if app_ctx.job_city.trim().is_empty() {
-        "面议".to_owned()
-    } else {
-        app_ctx.job_city.clone()
-    };
+    let city = app_ctx.job_city.trim().to_owned();
     // 实习岗目录中的薪资区间多为日薪且无固定年薪月数，不能直接套用月薪+12..=24月策略。
     let (salary_min, salary_max, months) = match app_ctx.job_type {
         JobType::Internship => (None, None, None),

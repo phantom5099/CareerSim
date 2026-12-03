@@ -113,7 +113,8 @@ function deadlinePassed(offer: Offer): boolean {
                 </span>
               </div>
               <p class="mt-1 text-[0.66rem] text-ink-faint">
-                {{ card.offer.city }} · 发出于 {{ formatDate(card.offer.issuedAt) }} · 答复截止
+                <template v-if="card.offer.city">{{ card.offer.city }} · </template>发出于
+                {{ formatDate(card.offer.issuedAt) }} · 答复截止
                 {{ formatDateLong(card.offer.deadline) }}
                 <span v-if="deadlinePassed(card.offer)" class="text-vermilion">· 已过答复期</span>
               </p>

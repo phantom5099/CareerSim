@@ -623,7 +623,7 @@ async function declineNextStage(): Promise<void> {
                 <p class="text-[0.62rem] text-paper-light/60">OFFER 已签发 / OFFER ISSUED</p>
                 <p class="mt-2 font-display text-2xl leading-tight">
                   ¥{{ evaluation.offer.baseSalary.toLocaleString() }} / 月 ·
-                  {{ evaluation.offer.months }} 薪 · {{ evaluation.offer.city }}
+                  {{ evaluation.offer.months }} 薪<template v-if="evaluation.offer.city"> · {{ evaluation.offer.city }}</template>
                 </p>
                 <p v-if="evaluation.offer.bonus" class="mt-1.5 text-[0.72rem] text-paper-light/70">
                   奖金条款：{{ evaluation.offer.bonus }}

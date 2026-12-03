@@ -189,7 +189,10 @@ impl DefaultContextBuilder {
         );
         if stage.kind == StageKind::Offer {
             prompt.push_str("\n## Offer 授权策略\n");
-            let _ = writeln!(prompt, "- 工作城市：{}", ctx.offer_policy.city);
+            let city = ctx.offer_policy.city.trim();
+            if !city.is_empty() {
+                let _ = writeln!(prompt, "- 工作城市：{city}");
+            }
             match (ctx.offer_policy.salary_min, ctx.offer_policy.salary_max) {
                 (Some(min), Some(max)) => {
                     let _ = writeln!(prompt, "- 月度基本薪资区间：{min}..={max} 元/月");
