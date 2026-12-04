@@ -1,4 +1,4 @@
-import { JOB_TYPE_LABELS, salaryLabel } from '@/domain/types'
+import { JOB_TYPE_LABELS, salaryLabel, stageRequiresDialogue } from '@/domain/types'
 import type {
   Company,
   Job,
@@ -224,30 +224,34 @@ function pipelineInfo(index: number, source: Raw, projects: Raw[]): PipelineInfo
     name: textOr(source.name, `流程 ${index + 1}`),
     stages: stagesRaw
       .filter(isRecord)
-      .map((stage, position) => ({
-        position: typeof stage.position === 'number' ? stage.position : position,
-        kind: (STAGE_KINDS as readonly string[]).includes(textOr(stage.kind))
+      .map((stage, position) => {
+        const kind: StageKind = (STAGE_KINDS as readonly string[]).includes(textOr(stage.kind))
           ? (textOr(stage.kind) as StageKind)
-          : 'hr_screen',
-        title: textOr(stage.title, '面试阶段'),
-        minRounds: typeof stage.minRounds === 'number' ? stage.minRounds : 1,
-        maxRounds: typeof stage.maxRounds === 'number' ? stage.maxRounds : 3,
-        rubric: {
-          passScore:
-            isRecord(stage.rubric) && typeof stage.rubric.passScore === 'number'
-              ? stage.rubric.passScore
-              : 60,
-          dimensions:
-            isRecord(stage.rubric) && Array.isArray(stage.rubric.dimensions)
-              ? stage.rubric.dimensions.filter(isRecord).map((dimension) => ({
-                  key: textOr(dimension.key, 'dimension'),
-                  label: textOr(dimension.label, '综合表现'),
-                  weight: typeof dimension.weight === 'number' ? dimension.weight : 100,
-                  criteria: textOr(dimension.criteria, ''),
-                }))
-              : [{ key: 'overall', label: '综合表现', weight: 100, criteria: '' }],
-        },
-      })),
+          : 'hr_screen'
+        const dialogue = stageRequiresDialogue(kind)
+        return {
+          position: typeof stage.position === 'number' ? stage.position : position,
+          kind,
+          title: textOr(stage.title, '面试阶段'),
+          minRounds: typeof stage.minRounds === 'number' ? stage.minRounds : dialogue ? 1 : 0,
+          maxRounds: typeof stage.maxRounds === 'number' ? stage.maxRounds : dialogue ? 3 : 0,
+          rubric: {
+            passScore:
+              isRecord(stage.rubric) && typeof stage.rubric.passScore === 'number'
+                ? stage.rubric.passScore
+                : 60,
+            dimensions:
+              isRecord(stage.rubric) && Array.isArray(stage.rubric.dimensions)
+                ? stage.rubric.dimensions.filter(isRecord).map((dimension) => ({
+                    key: textOr(dimension.key, 'dimension'),
+                    label: textOr(dimension.label, '综合表现'),
+                    weight: typeof dimension.weight === 'number' ? dimension.weight : 100,
+                    criteria: textOr(dimension.criteria, ''),
+                  }))
+                : [{ key: 'overall', label: '综合表现', weight: 100, criteria: '' }],
+          },
+        }
+      }),
   }
 }
 

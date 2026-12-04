@@ -115,8 +115,8 @@ async fn setup_application(app: &Router, username: &str) -> (String, String) {
                 "stages": [
                     {
                         "position": 0,
-                        "kind": "hr_screen",
-                        "title": "简历初筛",
+                        "kind": "tech_interview",
+                        "title": "技术一面",
                         "minRounds": 1,
                         "maxRounds": 2,
                         "rubric": rubric
@@ -517,6 +517,42 @@ async fn offer_stage_pass_issues_offer_and_marks_last_stage_done() {
     assert_eq!(offers_body.as_array().unwrap().len(), 1);
     assert_eq!(offers_body[0]["baseSalary"], 22000);
     assert_eq!(offers_body[0]["status"], "pending");
+
+    // 离开 active 进入 offer（含 Offer 待答复）后允许重新投递；新在途投递建立后再次投递返回 409。
+    let job_id = offer_body["application"]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let resume_id = offer_body["application"]["resumeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reapplied = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/applications",
+            &cookie,
+            json!({ "jobId": job_id, "resumeId": resume_id }),
+        ),
+    )
+    .await;
+    assert_eq!(reapplied.status(), StatusCode::CREATED);
+    let reapplied_body = body_json(reapplied).await;
+    assert_ne!(reapplied_body["id"], app_id);
+    assert_eq!(reapplied_body["status"], "active");
+
+    let duplicate_active = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/applications",
+            &cookie,
+            json!({ "jobId": job_id, "resumeId": resume_id }),
+        ),
+    )
+    .await;
+    assert_eq!(duplicate_active.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -581,4 +617,291 @@ async fn interview_routes_enforce_input_bounds_ownership_and_upstream_errors() {
             .unwrap()
             .contains("provider timeout")
     );
+}
+
+#[tokio::test]
+async fn resume_screening_evaluates_on_start_and_rejects_candidate_turns() {
+    let app = app_with_llm_results(vec![
+        eval_reply(84, "简历项目经历与岗位高度契合，通过书面初筛。", None),
+        eval_reply(42, "缺少岗位要求的核心工程经历。", None),
+    ]);
+    let cookie = registered_cookie(&app, "grace").await;
+    let second_cookie = registered_cookie(&app, "heidi").await;
+
+    let company = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/companies",
+            &cookie,
+            json!({
+                "name": "青梧测试数据",
+                "industry": "数据服务",
+                "city": "杭州",
+                "size": "50–200 人",
+                "tagline": "测试数据服务",
+                "description": "用于初筛路由测试的虚构公司。",
+                "logoText": "青",
+                "accent": "#2F5D50"
+            }),
+        ),
+    )
+    .await;
+    let company_id = body_json(company).await["id"].as_str().unwrap().to_owned();
+
+    let project = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            &format!("/api/v1/companies/{company_id}/projects"),
+            &cookie,
+            json!({ "name": "2027 校招", "season": "2027", "status": "open" }),
+        ),
+    )
+    .await;
+    let project_id = body_json(project).await["id"].as_str().unwrap().to_owned();
+
+    let rubric = json!({
+        "passScore": 60,
+        "dimensions": [
+            {"key": "match", "label": "岗位匹配", "weight": 100, "criteria": "简历匹配度"}
+        ]
+    });
+    let pipeline = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            &format!("/api/v1/projects/{project_id}/pipelines"),
+            &cookie,
+            json!({
+                "name": "含初筛标准流程",
+                "stages": [
+                    {
+                        "position": 0,
+                        "kind": "hr_screen",
+                        "title": "简历初筛",
+                        "minRounds": 0,
+                        "maxRounds": 0,
+                        "rubric": rubric
+                    },
+                    {
+                        "position": 1,
+                        "kind": "tech_interview",
+                        "title": "技术一面",
+                        "minRounds": 1,
+                        "maxRounds": 2,
+                        "rubric": rubric
+                    },
+                    {
+                        "position": 2,
+                        "kind": "offer",
+                        "title": "Offer",
+                        "minRounds": 1,
+                        "maxRounds": 2,
+                        "rubric": rubric
+                    }
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(pipeline.status(), StatusCode::CREATED);
+    let pipeline_id = body_json(pipeline).await["id"].as_str().unwrap().to_owned();
+
+    let job = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            &format!("/api/v1/projects/{project_id}/jobs"),
+            &cookie,
+            json!({
+                "pipelineId": pipeline_id,
+                "title": "数据工程实习生",
+                "city": "杭州",
+                "jobType": "internship",
+                "status": "open"
+            }),
+        ),
+    )
+    .await;
+    let job_id = body_json(job).await["id"].as_str().unwrap().to_owned();
+
+    let resume = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/resumes",
+            &cookie,
+            json!({
+                "title": "数据简历",
+                "payload": {
+                    "name": "测试候选人",
+                    "summary": "熟悉 ETL 与 SQL 数据建模"
+                }
+            }),
+        ),
+    )
+    .await;
+    let resume_id = body_json(resume).await["id"].as_str().unwrap().to_owned();
+
+    let created = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/applications",
+            &cookie,
+            json!({ "jobId": job_id, "resumeId": resume_id }),
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_body = body_json(created).await;
+    let app_id = created_body["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_body["currentStage"], "hr_screen");
+
+    // 首次读取简历初筛：needsOpening 为 false，确保前端打开页面不会自动发问。
+    let initial = send(
+        app.clone(),
+        authed_empty(
+            "GET",
+            &format!("/api/v1/applications/{app_id}/interview"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial_body = body_json(initial).await;
+    assert_eq!(initial_body["needsOpening"], false);
+    assert_eq!(initial_body["stage"]["minRounds"], 0);
+    assert_eq!(initial_body["stage"]["maxRounds"], 0);
+    assert_eq!(initial_body["messages"].as_array().unwrap().len(), 0);
+
+    // 简历初筛严禁候选人提交回答。
+    let turn_rejected = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            &format!("/api/v1/applications/{app_id}/interview/turns"),
+            &cookie,
+            json!({ "content": "初筛不应允许作答" }),
+        ),
+    )
+    .await;
+    assert_eq!(turn_rejected.status(), StatusCode::BAD_REQUEST);
+
+    // 用户点击开始评估：单次调用直接完成初筛评估并进入待决定态。
+    let evaluated = send(
+        app.clone(),
+        authed_empty(
+            "POST",
+            &format!("/api/v1/applications/{app_id}/interview/start"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(evaluated.status(), StatusCode::OK);
+    let evaluated_body = body_json(evaluated).await;
+    assert_eq!(evaluated_body["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(evaluated_body["evaluation"]["total"], 84);
+    assert_eq!(evaluated_body["evaluation"]["passed"], true);
+    assert_eq!(evaluated_body["application"]["status"], "active");
+    assert_eq!(
+        evaluated_body["pendingTransition"]["nextStageTitle"],
+        "技术一面"
+    );
+
+    // 接受进入下一流程后，技术一面恢复 needsOpening = true 的对话模式。
+    let accepted = send(
+        app.clone(),
+        authed_empty(
+            "POST",
+            &format!("/api/v1/applications/{app_id}/advance"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    let next_room = send(
+        app.clone(),
+        authed_empty(
+            "GET",
+            &format!("/api/v1/applications/{app_id}/interview"),
+            &cookie,
+        ),
+    )
+    .await;
+    let next_body = body_json(next_room).await;
+    assert_eq!(next_body["stage"]["kind"], "tech_interview");
+    assert_eq!(next_body["needsOpening"], true);
+
+    // 另一名候选人初筛未达通过线时，直接置为 rejected 且当前阶段标记为 failed。
+    let second_resume = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/resumes",
+            &second_cookie,
+            json!({
+                "title": "基础简历",
+                "payload": {
+                    "name": "候选人乙",
+                    "summary": "暂无相关方向经历"
+                }
+            }),
+        ),
+    )
+    .await;
+    let second_resume_id = body_json(second_resume).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let second_created = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/applications",
+            &second_cookie,
+            json!({ "jobId": job_id, "resumeId": second_resume_id }),
+        ),
+    )
+    .await;
+    let second_app_id = body_json(second_created).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rejected = send(
+        app.clone(),
+        authed_empty(
+            "POST",
+            &format!("/api/v1/applications/{second_app_id}/interview/start"),
+            &second_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::OK);
+    let rejected_body = body_json(rejected).await;
+    assert_eq!(rejected_body["evaluation"]["total"], 42);
+    assert_eq!(rejected_body["evaluation"]["passed"], false);
+    assert_eq!(rejected_body["application"]["status"], "rejected");
+    assert_eq!(rejected_body["application"]["stages"][0]["state"], "failed");
+    assert!(rejected_body.get("pendingTransition").is_none());
+
+    // 初筛未通过进入 rejected 后，同一候选人可对该岗位重新发起投递。
+    let second_reapplied = send(
+        app.clone(),
+        authed_json(
+            "POST",
+            "/api/v1/applications",
+            &second_cookie,
+            json!({ "jobId": job_id, "resumeId": second_resume_id }),
+        ),
+    )
+    .await;
+    assert_eq!(second_reapplied.status(), StatusCode::CREATED);
+    let second_reapplied_body = body_json(second_reapplied).await;
+    assert_ne!(second_reapplied_body["id"], second_app_id);
+    assert_eq!(second_reapplied_body["status"], "active");
 }

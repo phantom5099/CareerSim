@@ -18,15 +18,6 @@ export const STAGE_LABELS: Record<StageKey, string> = {
   offer: 'Offer',
 }
 
-export const STAGE_NOTES: Record<StageKey, string> = {
-  hr_screen: 'HR 视角',
-  exam: '限时作答',
-  tech_interview: '项目深挖',
-  manager_interview: '业务判断',
-  hrbp_interview: '动机与匹配',
-  offer: '谈薪与选择',
-}
-
 export type ProjectStatus = 'open' | 'closed'
 
 export interface RecruitmentProject {
@@ -294,6 +285,11 @@ export function effectiveProjectStatus(project: {
 
 export function stageIndex(stage: StageKey): number {
   return STAGE_ORDER.indexOf(stage)
+}
+
+/** 当前阶段类型是否需要候选人对话作答；`hr_screen`（简历初筛）由模型直接书面评估。 */
+export function stageRequiresDialogue(kind: StageKind): boolean {
+  return kind !== 'hr_screen'
 }
 
 /** 当前阶段是否由候选人操作（进行中）；包括简历初筛与 Offer 沟通阶段。 */

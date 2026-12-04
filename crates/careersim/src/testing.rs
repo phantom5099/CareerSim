@@ -1734,10 +1734,11 @@ impl ApplicationStore for InMemoryApplicationStore {
             return Err(ApplicationError::SessionNotFound);
         }
         let mut rows = self.rows.lock().unwrap();
-        if rows
-            .iter()
-            .any(|app| app.user_id == owner && app.job_id == new.job_id)
-        {
+        if rows.iter().any(|app| {
+            app.user_id == owner
+                && app.job_id == new.job_id
+                && app.status == ApplicationStatus::Active
+        }) {
             return Err(ApplicationError::Conflict);
         }
         let app = Application {
@@ -1794,6 +1795,16 @@ impl ApplicationStore for InMemoryApplicationStore {
             ));
         }
         let mut rows = self.rows.lock().unwrap();
+        if status == ApplicationStatus::Active
+            && rows.iter().any(|app| {
+                app.id != id
+                    && app.user_id == owner
+                    && app.job_id == job_id
+                    && app.status == ApplicationStatus::Active
+            })
+        {
+            return Err(ApplicationError::Conflict);
+        }
         let app = rows
             .iter_mut()
             .find(|app| app.id == id && app.user_id == owner)

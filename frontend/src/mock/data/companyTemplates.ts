@@ -474,8 +474,8 @@ export function defaultTemplateStages() {
       position: 0,
       kind: 'hr_screen',
       title: '简历初筛',
-      minRounds: 1,
-      maxRounds: 1,
+      minRounds: 0,
+      maxRounds: 0,
       rubric: {
         passScore: 60,
         dimensions: [

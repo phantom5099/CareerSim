@@ -182,11 +182,17 @@ impl DefaultContextBuilder {
             "通过规则：总分（0..=100）达到 {} 即通过；总分由系统按维度评分计算，你只能提交维度分数与依据。",
             stage.rubric.pass_score
         );
-        let _ = writeln!(
-            prompt,
-            "轮次规则：本阶段至少 {} 轮、至多 {} 轮对话；每条用户消息末尾附有“系统提示：”开头的轮次注，标注当前轮次。达到条件后必须调用 complete_stage 提交阶段结论。",
-            stage.min_rounds, stage.max_rounds
-        );
+        if stage.kind.requires_dialogue() {
+            let _ = writeln!(
+                prompt,
+                "轮次规则：本阶段至少 {} 轮、至多 {} 轮对话；每条用户消息末尾附有“系统提示：”开头的轮次注，标注当前轮次。达到条件后必须调用 complete_stage 提交阶段结论。",
+                stage.min_rounds, stage.max_rounds
+            );
+        } else {
+            prompt.push_str(
+                "执行方式：本阶段为简历初筛（纯模型书面评审），无候选人问答环节。请直接依据公司、岗位、简历摘要与候选人资料调用 complete_stage 提交各维度分数、评分依据与阶段总评，不要向候选人提问或输出普通对话。\n",
+            );
+        }
         if stage.kind == StageKind::Offer {
             prompt.push_str("\n## Offer 授权策略\n");
             let city = ctx.offer_policy.city.trim();
@@ -268,6 +274,13 @@ impl DefaultContextBuilder {
 
         let mut index = start;
         while index < session.events.len() {
+            if !ctx.stage.kind.requires_dialogue()
+                && super::session::event_turn_id(&session.events[index].kind)
+                    != Some(session.last_turn_id)
+            {
+                index += 1;
+                continue;
+            }
             match &session.events[index].kind {
                 SessionEventKind::UserMessage {
                     content, source, ..
@@ -325,7 +338,10 @@ impl DefaultContextBuilder {
                 }
             }
         }
-        if evaluation_mode && let Some(Message::User { content }) = messages.last_mut() {
+        if evaluation_mode
+            && ctx.stage.kind.requires_dialogue()
+            && let Some(Message::User { content }) = messages.last_mut()
+        {
             content.push_str(
                 "\n系统提示：本阶段已达到最大轮次，请立即调用 complete_stage 提交评分与总结，不要继续提问。",
             );

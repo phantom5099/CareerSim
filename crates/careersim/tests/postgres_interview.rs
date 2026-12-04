@@ -18,9 +18,11 @@ use careersim::{
         session::{ApplicationId, SessionBinding, SessionService},
         tool::{ToolCall, ToolRegistry},
     },
-    application::{ApplicationStatus, CreateApplicationInput, postgres_application_service},
+    application::{
+        ApplicationError, ApplicationStatus, CreateApplicationInput, postgres_application_service,
+    },
     catalog::model::JobId,
-    interview::InterviewService,
+    interview::{InterviewError, InterviewService},
     llm::client::{ChatRequest, ChatResponse, LlmClient, LlmError},
     pipeline::model::StageKind,
     postgres_session_service,
@@ -64,14 +66,6 @@ impl LlmClient for ScriptedLlm {
             .unwrap()
             .pop_front()
             .ok_or_else(|| LlmError::api("no scripted response left"))
-    }
-}
-
-fn text_reply(content: &str) -> ChatResponse {
-    ChatResponse {
-        content: content.to_owned(),
-        tool_calls: Vec::new(),
-        usage: None,
     }
 }
 
@@ -164,8 +158,7 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
     ));
     let sessions = Arc::new(postgres_session_service(pool.clone()));
     let llm = Arc::new(ScriptedLlm::new(vec![
-        // 投递 1（后端）：开场 + 通过初筛
-        text_reply("你好，请先介绍你的后端项目经验。"),
+        // 投递 1（后端）：点击开始初筛直接完成书面评估
         hr_screen_pass(
             json!([
                 {"key": "match", "score": 85, "note": "技术栈匹配"},
@@ -173,8 +166,7 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
             ]),
             "后端初筛通过。",
         ),
-        // 投递 2（产品）：开场 + 通过初筛
-        text_reply("你好，请介绍一个你主导的产品案例。"),
+        // 投递 2（产品）：点击开始初筛直接完成书面评估
         hr_screen_pass(
             json!([
                 {"key": "match", "score": 80, "note": "产品思路清晰"}
@@ -220,23 +212,29 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
         .await
         .unwrap();
 
-    // 开场提问 -> 回答触发评估通过
-    let started = interview
-        .start_stage(&user, app1_id, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(!started.needs_opening);
-    assert_eq!(started.messages.len(), 1);
+    // 简历初筛阶段初始不触发开场提问，轮次为 0，且拒绝候选人提交回答。
+    let initial = interview.get_interview(&user, app1_id, None).await.unwrap();
+    assert!(!initial.needs_opening);
+    assert_eq!(initial.stage.min_rounds, 0);
+    assert_eq!(initial.stage.max_rounds, 0);
 
-    let evaluated = interview
+    let turn_err = interview
         .submit_turn(
             &user,
             app1_id,
-            "我负责过 Rust 后端与 PostgreSQL 高并发服务。".to_owned(),
+            "简历初筛不应接受候选人回答。".to_owned(),
             CancellationToken::new(),
         )
+        .await;
+    assert!(matches!(turn_err, Err(InterviewError::InvalidState(_))));
+
+    // 用户点击开始初筛评估 -> 单回合直接产出评分并进入待决定态。
+    let evaluated = interview
+        .start_stage(&user, app1_id, CancellationToken::new())
         .await
         .unwrap();
+    assert!(!evaluated.needs_opening);
+    assert!(evaluated.messages.is_empty());
     let eval = evaluated.evaluation.expect("stage evaluation should exist");
     assert!(eval.passed);
     assert_eq!(eval.total, 81); // 85*60% + 75*40% = 81
@@ -258,7 +256,7 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
         Some(1)
     );
 
-    // 接受下一流程 -> 推进至 position 1 (exam)，pending_transition 清除。
+    // 接受下一流程 -> 推进至 position 1 (exam)，pending_transition 清除，且下一阶段需要开场提问。
     let accepted = interview
         .decide_stage_transition(&user, app1_id, true)
         .await
@@ -266,8 +264,10 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
     assert_eq!(accepted.application.status, ApplicationStatus::Active);
     assert_eq!(accepted.application.stage_position, 1);
     assert!(accepted.pending_transition.is_none());
+    let exam_room = interview.get_interview(&user, app1_id, None).await.unwrap();
+    assert!(exam_room.needs_opening);
 
-    // 2) 创建投递 2（产品），评估通过后选择拒绝下一流程 -> withdrawn
+    // 2) 创建投递 2（产品），初筛评估通过后选择拒绝下一流程 -> withdrawn
     let job2 = JobId::from_uuid(SEED_PM_JOB_ID.parse().unwrap());
     let app2_id = ApplicationId::generate();
     let stage2 = applications.initial_stage(user.id, job2).await.unwrap();
@@ -300,15 +300,6 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
         .start_stage(&user, app2_id, CancellationToken::new())
         .await
         .unwrap();
-    interview
-        .submit_turn(
-            &user,
-            app2_id,
-            "我负责过 B 端评测产品从 0 到 1。".to_owned(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
     let declined = interview
         .decide_stage_transition(&user, app2_id, false)
         .await
@@ -316,4 +307,61 @@ async fn postgres_interview_accept_and_decline_roundtrip() {
     assert_eq!(declined.application.status, ApplicationStatus::Withdrawn);
     assert_eq!(declined.application.stage_position, 0);
     assert!(declined.pending_transition.is_none());
+
+    // 3) 真实 PostgreSQL 部分唯一索引校验：进行中的 job1 禁止重复投递，已撤回结束的 job2 允许重新投递。
+    let dup_app1_id = ApplicationId::generate();
+    let dup_stage1 = applications.initial_stage(user.id, job1).await.unwrap();
+    let dup_sess1 = sessions
+        .create(
+            SessionBinding::ApplicationStage {
+                application_id: dup_app1_id,
+            },
+            dup_stage1.clone(),
+        )
+        .await
+        .unwrap();
+    cleanup.track_session(dup_sess1.id);
+    let conflict = applications
+        .create(
+            user.id,
+            CreateApplicationInput {
+                id: dup_app1_id,
+                job_id: job1,
+                resume_id,
+                session_id: dup_sess1.id,
+            },
+            dup_stage1,
+            Utc::now(),
+        )
+        .await;
+    assert!(matches!(conflict, Err(ApplicationError::Conflict)));
+
+    let reapply_app2_id = ApplicationId::generate();
+    let reapply_stage2 = applications.initial_stage(user.id, job2).await.unwrap();
+    let reapply_sess2 = sessions
+        .create(
+            SessionBinding::ApplicationStage {
+                application_id: reapply_app2_id,
+            },
+            reapply_stage2.clone(),
+        )
+        .await
+        .unwrap();
+    cleanup.track_session(reapply_sess2.id);
+    let reapplied = applications
+        .create(
+            user.id,
+            CreateApplicationInput {
+                id: reapply_app2_id,
+                job_id: job2,
+                resume_id,
+                session_id: reapply_sess2.id,
+            },
+            reapply_stage2,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reapplied.status, ApplicationStatus::Active);
+    assert_ne!(reapplied.id, app2_id);
 }

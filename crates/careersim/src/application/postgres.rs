@@ -777,7 +777,13 @@ impl ApplicationStore for PgApplicationStore {
         .bind(now)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| backend("update application", error))?
+        .map_err(|error| {
+            if unique_violation(&error) {
+                ApplicationError::Conflict
+            } else {
+                backend("update application", error)
+            }
+        })?
         .ok_or(ApplicationError::NotFound)?;
         tx.commit()
             .await

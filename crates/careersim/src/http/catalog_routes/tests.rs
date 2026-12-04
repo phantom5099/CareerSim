@@ -56,8 +56,8 @@ fn pipeline_payload(name: &str) -> Value {
     json!({
         "name": name,
         "stages": [
-            {"position": 0, "kind": "hr_screen", "title": "HR 初筛",
-             "minRounds": 1, "maxRounds": 3, "rubric": rubric},
+            {"position": 0, "kind": "hr_screen", "title": "简历初筛",
+             "minRounds": 0, "maxRounds": 0, "rubric": rubric},
             {"position": 1, "kind": "offer", "title": "Offer 沟通",
              "minRounds": 1, "maxRounds": 3, "rubric": rubric},
         ],
@@ -521,9 +521,10 @@ fn valid_template() -> Value {
         ],
     });
     let stage = |position: u16, kind: &str, title: &str| {
+        let (min_rounds, max_rounds) = if kind == "hr_screen" { (0, 0) } else { (1, 3) };
         json!({
             "position": position, "kind": kind, "title": title,
-            "minRounds": 1, "maxRounds": 3, "rubric": rubric,
+            "minRounds": min_rounds, "maxRounds": max_rounds, "rubric": rubric,
         })
     };
     json!({

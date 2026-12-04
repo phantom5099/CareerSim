@@ -50,7 +50,10 @@ export const useApplicationsStore = defineStore('applications', () => {
     resumeTitle: string,
   ): Promise<Application> {
     const existing = applications.value.find(
-      (application) => application.companyId === company.id && application.jobId === job.id,
+      (application) =>
+        application.companyId === company.id &&
+        application.jobId === job.id &&
+        application.status === 'active',
     )
     if (existing) {
       return existing

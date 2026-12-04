@@ -16,7 +16,7 @@ use super::{
 use crate::{
     account::model::User,
     agent::{
-        agent_loop::{AgentLoop, LoopError},
+        agent_loop::{AgentLoop, LoopError, TurnResult},
         context::TurnContext,
         session::{
             ApplicationId, Session, SessionError, SessionEventKind, SessionService,
@@ -112,30 +112,55 @@ impl InterviewService {
         self.reconcile_application(user, &mut app_ctx, &session)
             .await?;
 
-        if app_ctx.view.application.status != ApplicationStatus::Active {
-            return self.build_interview_view(&app_ctx, &session, None);
-        }
-        if session.stage_completed || has_opening_in_stage(&session) {
+        if app_ctx.view.application.status != ApplicationStatus::Active || session.stage_completed {
             return self.build_interview_view(&app_ctx, &session, None);
         }
 
         let turn_ctx = self.build_turn_context(user, &app_ctx, &session).await?;
-        let outcome = self
-            .agent
-            .run_opening_turn(app_ctx.view.application.session_id, &turn_ctx, cancel)
-            .await
-            .map_err(map_loop_error)?;
+        if turn_ctx.stage.kind.requires_dialogue() {
+            if has_opening_in_stage(&session) {
+                return self.build_interview_view(&app_ctx, &session, None);
+            }
+            let outcome = self
+                .agent
+                .run_opening_turn(app_ctx.view.application.session_id, &turn_ctx, cancel)
+                .await
+                .map_err(map_loop_error)?;
 
-        if let Some(result) = outcome {
-            match result.reason {
-                TurnEndReason::Done => {}
-                TurnEndReason::Interrupted => return Err(InterviewError::Cancelled),
-                TurnEndReason::Error | TurnEndReason::MaxSteps => {
-                    return Err(InterviewError::TurnFailed(result.error.unwrap_or_else(
-                        || "failed to generate opening question".to_owned(),
-                    )));
+            if let Some(result) = outcome {
+                match result.reason {
+                    TurnEndReason::Done => {}
+                    TurnEndReason::Interrupted => return Err(InterviewError::Cancelled),
+                    TurnEndReason::Error | TurnEndReason::MaxSteps => {
+                        return Err(InterviewError::TurnFailed(result.error.unwrap_or_else(
+                            || "failed to generate opening question".to_owned(),
+                        )));
+                    }
                 }
             }
+        } else {
+            let current_position = u32::from(turn_ctx.stage.position);
+            let outcome = self
+                .agent
+                .run_stage_evaluation(app_ctx.view.application.session_id, &turn_ctx, cancel)
+                .await
+                .map_err(map_loop_error)?;
+
+            if let Some(result) = outcome {
+                self.apply_turn_result(
+                    user,
+                    application_id,
+                    current_position,
+                    &result,
+                    "resume screening evaluation did not complete",
+                )
+                .await?;
+            }
+            app_ctx.view = self
+                .applications
+                .get_view(user.id, application_id)
+                .await
+                .map_err(map_application_error)?;
         }
 
         let updated_session = self
@@ -197,6 +222,11 @@ impl InterviewService {
         }
 
         let turn_ctx = self.build_turn_context(user, &app_ctx, &session).await?;
+        if !turn_ctx.stage.kind.requires_dialogue() {
+            return Err(InterviewError::InvalidState(
+                "resume screening stage does not accept candidate answers".to_owned(),
+            ));
+        }
         let current_position = u32::from(turn_ctx.stage.position);
         let result = self
             .agent
@@ -209,6 +239,37 @@ impl InterviewService {
             .await
             .map_err(map_loop_error)?;
 
+        self.apply_turn_result(
+            user,
+            application_id,
+            current_position,
+            &result,
+            "interview turn did not complete",
+        )
+        .await?;
+
+        let updated_view = self
+            .applications
+            .get_view(user.id, application_id)
+            .await
+            .map_err(map_application_error)?;
+        app_ctx.view = updated_view;
+        let updated_session = self
+            .sessions
+            .load(app_ctx.view.application.session_id)
+            .await
+            .map_err(map_session_error)?;
+        self.build_interview_view(&app_ctx, &updated_session, None)
+    }
+
+    async fn apply_turn_result(
+        &self,
+        user: &User,
+        application_id: ApplicationId,
+        current_position: u32,
+        result: &TurnResult,
+        default_failure: &str,
+    ) -> Result<(), InterviewError> {
         if let Some(completion) = &result.stage_completion {
             match &completion.outcome {
                 StageOutcome::Rejected => {
@@ -245,32 +306,19 @@ impl InterviewService {
                 score = completion.record.evaluation.total.value(),
                 "stage evaluation persisted"
             );
-        } else {
-            match result.reason {
-                TurnEndReason::Done => {}
-                TurnEndReason::Interrupted => return Err(InterviewError::Cancelled),
-                TurnEndReason::Error | TurnEndReason::MaxSteps => {
-                    return Err(InterviewError::TurnFailed(
-                        result
-                            .error
-                            .unwrap_or_else(|| "interview turn did not complete".to_owned()),
-                    ));
-                }
-            }
+            return Ok(());
         }
 
-        let updated_view = self
-            .applications
-            .get_view(user.id, application_id)
-            .await
-            .map_err(map_application_error)?;
-        app_ctx.view = updated_view;
-        let updated_session = self
-            .sessions
-            .load(app_ctx.view.application.session_id)
-            .await
-            .map_err(map_session_error)?;
-        self.build_interview_view(&app_ctx, &updated_session, None)
+        match result.reason {
+            TurnEndReason::Done => Ok(()),
+            TurnEndReason::Interrupted => Err(InterviewError::Cancelled),
+            TurnEndReason::Error | TurnEndReason::MaxSteps => Err(InterviewError::TurnFailed(
+                result
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| default_failure.to_owned()),
+            )),
+        }
     }
 
     #[instrument(
@@ -530,6 +578,7 @@ impl InterviewService {
                 None
             };
         let needs_opening = is_current
+            && stage_def.kind.requires_dialogue()
             && app_ctx.view.application.status == ApplicationStatus::Active
             && !session.stage_completed
             && !has_opening_in_stage(session);
@@ -596,7 +645,7 @@ fn project_stage_events(session: &Session, stage_def: &StageDefinition) -> Proje
                 turn_id,
                 content,
                 source: UserMessageSource::User,
-            } if cursor_position == stage_def.position => {
+            } if cursor_position == stage_def.position && stage_def.kind.requires_dialogue() => {
                 user_rounds += 1;
                 messages.push(InterviewMessageView {
                     seq: event.seq,
@@ -612,6 +661,7 @@ fn project_stage_events(session: &Session, stage_def: &StageDefinition) -> Proje
                 tool_calls,
                 ..
             } if cursor_position == stage_def.position
+                && stage_def.kind.requires_dialogue()
                 && tool_calls.is_empty()
                 && !content.trim().is_empty()
                 && completed_turn_id != Some(*turn_id) =>
@@ -734,7 +784,9 @@ fn map_loop_error(error: LoopError) -> InterviewError {
     match error {
         LoopError::SessionBusy => InterviewError::SessionBusy,
         LoopError::Session(err) => map_session_error(err),
-        LoopError::StageMismatch { .. } | LoopError::StageAlreadyCompleted => {
+        LoopError::StageMismatch { .. }
+        | LoopError::StageAlreadyCompleted
+        | LoopError::UnsupportedStageOperation { .. } => {
             InterviewError::InvalidState(error.to_string())
         }
     }

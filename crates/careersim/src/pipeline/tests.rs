@@ -50,7 +50,7 @@ fn stage(
 
 fn valid_stages() -> Vec<StageDefinition> {
     vec![
-        stage(0, StageKind::HrScreen, 1, 2, &[0]),
+        stage(0, StageKind::HrScreen, 0, 0, &[0]),
         stage(1, StageKind::TechInterview, 2, 8, &[60, 40]),
         stage(2, StageKind::Offer, 1, 4, &[100]),
     ]
@@ -86,7 +86,7 @@ fn parse_rejects_empty_pipeline() {
 #[test]
 fn parse_rejects_non_contiguous_stage_positions() {
     let stages = vec![
-        stage(0, StageKind::HrScreen, 1, 2, &[0]),
+        stage(0, StageKind::HrScreen, 0, 0, &[0]),
         stage(2, StageKind::Offer, 1, 2, &[0]),
     ];
     assert!(matches!(
@@ -98,7 +98,7 @@ fn parse_rejects_non_contiguous_stage_positions() {
 #[test]
 fn parse_rejects_missing_or_duplicated_offer() {
     let no_offer = vec![
-        stage(0, StageKind::HrScreen, 1, 2, &[0]),
+        stage(0, StageKind::HrScreen, 0, 0, &[0]),
         stage(1, StageKind::TechInterview, 1, 2, &[0]),
     ];
     assert_eq!(
@@ -130,14 +130,28 @@ fn parse_rejects_offer_before_last() {
 
 #[test]
 fn parse_rejects_invalid_round_bounds() {
-    for (min_rounds, max_rounds) in [(0, 2), (3, 2), (1, 21)] {
+    for (min_rounds, max_rounds) in [(0, 0), (0, 2), (3, 2), (1, 21)] {
         let stages = vec![stage(0, StageKind::Offer, min_rounds, max_rounds, &[0])];
         assert!(
             matches!(
                 PipelineDefinition::parse(stages),
                 Err(PipelineError::InvalidStage { .. })
             ),
-            "rounds ({min_rounds}, {max_rounds}) must be rejected"
+            "dialogue rounds ({min_rounds}, {max_rounds}) must be rejected"
+        );
+    }
+
+    for (min_rounds, max_rounds) in [(1, 1), (0, 1), (1, 0), (1, 2)] {
+        let stages = vec![
+            stage(0, StageKind::HrScreen, min_rounds, max_rounds, &[0]),
+            stage(1, StageKind::Offer, 1, 2, &[0]),
+        ];
+        assert!(
+            matches!(
+                PipelineDefinition::parse(stages),
+                Err(PipelineError::InvalidStage { position: 0, .. })
+            ),
+            "hr_screen rounds ({min_rounds}, {max_rounds}) must be rejected"
         );
     }
 }
@@ -161,7 +175,7 @@ fn parse_rejects_invalid_dimension_sets() {
 
 #[test]
 fn parse_rejects_duplicate_dimension_keys() {
-    let mut hr = stage(0, StageKind::HrScreen, 1, 2, &[50, 50]);
+    let mut hr = stage(0, StageKind::HrScreen, 0, 0, &[50, 50]);
     hr.rubric.dimensions[1].key = hr.rubric.dimensions[0].key.clone();
     let stages = vec![hr, stage(1, StageKind::Offer, 1, 2, &[0])];
     assert!(matches!(
