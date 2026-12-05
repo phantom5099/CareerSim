@@ -2,11 +2,11 @@
 import { computed, ref, watch } from 'vue'
 
 import { companiesApi } from '@/api/endpoints/companies'
-import { defaultTemplateStages } from '@/mock/data/companyTemplates'
 import {
   JOB_STATUS_LABELS,
   JOB_TYPE_LABELS,
   TEMPLATE_LIMITS,
+  defaultTemplateStages,
 } from '@/domain/types'
 import type {
   Job,

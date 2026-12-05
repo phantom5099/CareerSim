@@ -14,9 +14,9 @@
 | 后端 | Rust 2024 / Tokio / `sqlx` / PostgreSQL；模型访问走 OpenAI 兼容协议 |
 | 核心 | `AgentLoop`：会话、回合、阶段、角色、上下文投影、工具循环 |
 | 存储 | PostgreSQL 事件日志（存储不变量见 `crates/careersim/src/store/AGENTS.md`） |
-| 前端 | Vue 3 + Vite + TypeScript + Pinia + Tailwind；认证已接入 HTTP Cookie 会话，其余模块仍以 mock 运行 |
+| 前端 | Vue 3 + Vite + TypeScript + Pinia + Tailwind；全部端点模块均通过 HTTP Cookie 会话对接后端 |
 | 部署假设 | 单活部署（约束见 §5） |
-| 当前边界 | HTTP 层与账户模块已落地；`main` 经组合根 `app::run` 装配并等待退出信号 |
+| 当前边界 | 账户、目录、简历、投递、面试与 Offer 路由均已落地；`main` 经组合根 `app::run` 装配并等待退出信号 |
 | 许可证 | MIT；依赖许可证由 `deny.toml` 白名单约束 |
 
 工具链、edition、格式化与依赖版本统一以配置文件为准，不要凭记忆引用。

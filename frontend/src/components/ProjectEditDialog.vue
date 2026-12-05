@@ -2,10 +2,10 @@
 import { ref } from 'vue'
 
 import { companiesApi } from '@/api/endpoints/companies'
-import { defaultTemplateStages } from '@/mock/data/companyTemplates'
 import {
   PROJECT_STATUS_LABELS,
   TEMPLATE_LIMITS,
+  defaultTemplateStages,
 } from '@/domain/types'
 import type { ProjectStatus, RecruitmentProject } from '@/domain/types'
 

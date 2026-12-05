@@ -37,11 +37,32 @@ export interface ChangePasswordPayload {
   newPassword: string
 }
 
-export interface IndustriesResponse {
-  industries: string[]
-}
-
 // ---------- catalog（公司模板目录）payload ----------
+
+export interface CompanyTemplatePayload {
+  schemaVersion: 1
+  company: {
+    name: string
+    englishName: string
+    isPrivate?: boolean
+    industry: string
+    city: string
+    size: string
+    tagline: string
+    description: string
+    highlights: string[]
+    logoText: string
+    accent: string
+  }
+  projects: (ProjectPayload & { key: string })[]
+  pipelines: (PipelinePayload & { key: string; projectKey: string })[]
+  jobs: (Omit<JobPayload, 'pipelineId' | 'jobType'> & {
+    key: string
+    projectKey: string
+    pipelineKey: string
+    jobType: string
+  })[]
+}
 
 /** 公司补丁；省略 = 不修改。 */
 export interface CompanyPatchPayload {
