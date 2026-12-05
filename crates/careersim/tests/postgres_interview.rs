@@ -34,7 +34,7 @@ use careersim::{
 use chrono::Utc;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
-use support::CleanupGuard;
+use support::{CleanupGuard, unique_suffix};
 use tokio_util::sync::CancellationToken;
 
 /// 种子岗位：星屿科技 2027 校招后端开发工程师（hr_screen -> exam -> tech_interview -> offer）。
@@ -92,13 +92,9 @@ async fn setup_user(
 ) -> (User, careersim::resume::model::ResumeId) {
     let hasher = Arc::new(Argon2idHasher::new().expect("argon2 hasher"));
     let account = postgres_account_service(pool.clone(), hasher);
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
     let grant = account
         .register(RegisterInput {
-            username: format!("iv{tag}{}", suffix % 1_000_000_000),
+            username: format!("iv_{tag}_{}", unique_suffix()),
             password: "password123".to_owned(),
             display_name: "面试集成测试".to_owned(),
         })

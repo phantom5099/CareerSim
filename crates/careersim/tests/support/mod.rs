@@ -4,6 +4,13 @@ use careersim::{account::model::UserId, agent::session::SessionId};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
+/// 生成 16 位小写十六进制随机后缀，避免并发集成测试同毫秒撞名。
+#[allow(dead_code)]
+pub fn unique_suffix() -> String {
+    let hex = Uuid::new_v4().simple().to_string();
+    hex[..16].to_owned()
+}
+
 /// 集成测试创建的数据清理守卫；即使测试 panic，也会删除本用例拥有的行。
 pub struct CleanupGuard {
     database_url: String,

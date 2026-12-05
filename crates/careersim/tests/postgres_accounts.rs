@@ -13,7 +13,7 @@ use careersim::account::{
     service::{ChangePasswordInput, LoginInput, RegisterInput},
 };
 use sqlx::postgres::PgPoolOptions;
-use support::CleanupGuard;
+use support::{CleanupGuard, unique_suffix};
 
 async fn service() -> Option<(careersim::account::service::AccountService, CleanupGuard)> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -34,12 +34,7 @@ async fn service() -> Option<(careersim::account::service::AccountService, Clean
 }
 
 fn unique_username() -> String {
-    // 每次运行使用不同用户名，便于重复执行。
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis();
-    format!("a0_test_{suffix}")
+    format!("a0_test_{}", unique_suffix())
 }
 
 #[tokio::test]

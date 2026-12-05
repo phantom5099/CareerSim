@@ -6,10 +6,7 @@
 
 mod support;
 
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use careersim::{
     account::{
@@ -34,7 +31,7 @@ use careersim::{
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
-use support::CleanupGuard;
+use support::{CleanupGuard, unique_suffix};
 
 async fn setup() -> Option<(AccountService, CatalogService, CleanupGuard)> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -56,13 +53,6 @@ async fn setup() -> Option<(AccountService, CatalogService, CleanupGuard)> {
         postgres_catalog_service(pool),
         cleanup,
     ))
-}
-
-fn unique_suffix() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_millis()
 }
 
 async fn new_user(service: &AccountService, cleanup: &mut CleanupGuard, tag: &str) -> UserId {
