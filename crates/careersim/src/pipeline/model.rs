@@ -17,7 +17,7 @@ pub type StagePosition = u16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageKind {
-    /// HR 初筛。
+    /// 简历初筛；纯模型书面评估，无候选人对话。
     HrScreen,
     /// 笔试。
     Exam,
@@ -43,6 +43,11 @@ impl StageKind {
             Self::Offer => "offer",
         }
     }
+
+    /// 是否需要候选人对话作答；`HrScreen` 仅由模型书面评估简历，无问答轮次。
+    pub fn requires_dialogue(self) -> bool {
+        !matches!(self, Self::HrScreen)
+    }
 }
 
 /// 单个阶段的定义；字段级与流水线级约束由 `PipelineDefinition::parse` 统一校验。
@@ -53,9 +58,9 @@ pub struct StageDefinition {
     pub kind: StageKind,
     /// 展示标题，1..=40 字符。
     pub title: String,
-    /// 最少对话轮次；未达到不允许提交阶段结论。
+    /// 最少对话轮次；对话阶段未达到不允许提交阶段结论，无对话阶段固定为 0。
     pub min_rounds: u8,
-    /// 最大轮次；达到后强制进入评估轮。
+    /// 最大对话轮次；对话阶段达到后强制进入评估轮，无对话阶段固定为 0。
     pub max_rounds: u8,
     pub rubric: EvaluationRubric,
 }

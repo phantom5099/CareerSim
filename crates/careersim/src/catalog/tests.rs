@@ -19,12 +19,13 @@ fn rubric(pass_score: u8) -> Value {
 }
 
 fn stage(position: u16, kind: &str, title: &str) -> Value {
+    let (min_rounds, max_rounds) = if kind == "hr_screen" { (0, 0) } else { (1, 3) };
     json!({
         "position": position,
         "kind": kind,
         "title": title,
-        "minRounds": 1,
-        "maxRounds": 3,
+        "minRounds": min_rounds,
+        "maxRounds": max_rounds,
         "rubric": rubric(60),
     })
 }

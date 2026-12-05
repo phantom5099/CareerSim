@@ -28,45 +28,32 @@
 | 路径 | 内容 |
 | --- | --- |
 | `src/api/http.ts` | 请求客户端核心：`credentials: 'include'`、统一错误映射、非认证接口 401 时清空会话并跳登录 |
-| `src/api/endpoints/` | 端点契约接口 + 当前绑定（`auth.ts` 为 HTTP Cookie 实现，其余为 mock） |
-| `src/api/types.ts` | 接口 DTO：登录、认证会话、简历、行业等 |
+| `src/api/endpoints/` | 端点契约接口 + HTTP 实现（通过 `apiFetch` 访问 `/api/v1/*`） |
+| `src/api/types.ts` | 接口 DTO：登录、认证会话、公司目录、简历等 |
 | `src/api/error.ts` | 统一 `ApiError`（`status` + `code`） |
-| `src/domain/types.ts` | 领域模型与阶段常量（`Application`、`Company`、`Job`、`StageKey`） |
-| `src/mock/` | mock 实现与种子数据 |
+| `src/domain/types.ts` | 领域模型、阶段常量与默认流程预设（`Application`、`Company`、`Job`、`StageKey`） |
 | `src/pages/` | 路由页面 |
 | `src/components/` | 可复用组件 |
 | `src/layouts/` | 布局组件 |
 | `src/stores/` | Pinia store 与初始化逻辑 |
 | `src/router/` | 路由表、登录守卫、页面标题 |
 | `src/styles/` | Tailwind 主题变量与全局样式 |
-| `src/config/` | 演示配置 |
 | `src/content/` | 品牌文案 |
 
 ---
 
 ## 3. 数据访问与契约（核心规则）
 
-- **页面与 store 只通过 `@/api/endpoints/<module>` 暴露的绑定访问数据**，不得直接
-  import `@/mock/*`。
-- **契约先行**：新增或修改数据能力时，先在 `src/api/endpoints/<module>.ts` 定义接口，
-  再在 `src/mock/<module>.ts` 提供同签名实现，最后在端点模块里完成绑定。
-- 后端就绪后，只把绑定从 mock 换成 HTTP 实现，页面与 store 的调用方式不变。
-- 不在页面里写「有后端 / 无后端」的条件分支，也不在页面里直接拼请求。
+- **页面与 store 只通过 `@/api/endpoints/<module>` 暴露的绑定访问数据**，不在页面或
+  组件里直接拼 `fetch` 请求。
+- **契约先行**：新增或修改数据能力时，先在 `src/api/types.ts` 与
+  `src/api/endpoints/<module>.ts` 定义 DTO 和接口签名，再提供 HTTP 实现并同步更新调用方。
+- 不在页面里写「有后端 / 无后端」的条件分支，也不保留内存 mock 副本。
 - 错误统一使用 `ApiError`；不要各页各写一套错误结构。
-- mock 数据只存在内存中，刷新页面即重置；不要把它当成持久化数据源。
-- 契约变更必须同步 mock 实现与调用方；不允许只改类型不改实现。已接入 HTTP 的模块
-  （`auth.ts`）不再保留 mock，契约变更直接改 HTTP 实现与调用方。
+- 契约变更必须同步接口定义、HTTP 实现与调用方；不允许只改类型不改实现。
 
-当前端点模块：
-
-| 模块 | 绑定 |
-| --- | --- |
-| `auth.ts` | HTTP 实现（`apiFetch` + Cookie 会话；无 mock） |
-| `applications.ts` | `mockApplicationsApi` |
-| `companies.ts` | `mockCompaniesApi` |
-| `interviews.ts` | `mockInterviewsApi` |
-| `offers.ts` | `mockOffersApi` |
-| `resume.ts` | `mockResumeApi` |
+当前端点模块（均通过 `apiFetch` + Cookie 会话对接后端 `/api/v1/*`）：`auth.ts`、
+`applications.ts`、`companies.ts`、`interviews.ts`、`offers.ts`、`resume.ts`。
 
 ---
 
@@ -129,9 +116,8 @@ bun run preview   # 预览构建产物
 - 没有 ESLint 配置与 lint 脚本。
 - 没有测试框架与测试文件。
 - 没有前端 CI job。
-- 没有真实后端联调：所有端点当前绑定 mock。
 
-新增 lint、测试或 HTTP 客户端前先与用户确认。
+新增 lint、测试或额外请求客户端前先与用户确认。
 
 ---
 
@@ -140,5 +126,5 @@ bun run preview   # 预览构建产物
 - UI 改动必须启动 `bun run dev`，在浏览器走一遍主路径；无法验证时明确说明。
 - 至少覆盖：登录、公司列表与详情、投递、面试记录、Offer 列表，以及空数据与错误
   分支。
-- 修改 mock 行为时，同时验证页面刷新后的初始状态与操作后的状态一致。
+- 修改状态流转或持久化交互时，同时验证页面刷新后的初始状态与操作后的状态一致。
 - 不把「类型检查通过」当成「功能正确」；类型只证明接口形状，不证明交互行为。

@@ -24,7 +24,7 @@ use careersim::{
     },
 };
 use sqlx::postgres::PgPoolOptions;
-use support::CleanupGuard;
+use support::{CleanupGuard, unique_suffix};
 
 async fn setup(
     tag: &str,
@@ -50,13 +50,9 @@ async fn setup(
     // 每个用例注册独立用户，避免测试间干扰。
     let hasher = Arc::new(Argon2idHasher::new().expect("argon2 hasher"));
     let account = postgres_account_service(pool.clone(), hasher);
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
     let grant = account
         .register(RegisterInput {
-            username: format!("b2{tag}{}", suffix % 1_000_000_000),
+            username: format!("b2_{tag}_{}", unique_suffix()),
             password: "password123".to_owned(),
             display_name: "B2 集成测试".to_owned(),
         })

@@ -6,14 +6,14 @@ import { ApiError } from '@/api/error'
 import { interviewsApi } from '@/api/endpoints/interviews'
 import CompanyMark from '@/components/CompanyMark.vue'
 import StageRail from '@/components/StageRail.vue'
-import { STAGE_LABELS } from '@/domain/types'
+import { STAGE_LABELS, stageRequiresDialogue } from '@/domain/types'
 import type { InterviewRoom } from '@/domain/types'
 import { useApplicationsStore } from '@/stores/applications'
 import { useCompanyCatalogStore } from '@/stores/companyCatalog'
 import { useOffersStore } from '@/stores/offers'
 
 const ROLE_LABELS: Record<string, { name: string; title: string }> = {
-  hr_screener: { name: '简历初筛官', title: '招聘团队 · 简历初筛' },
+  hr_screener: { name: '简历初筛官', title: '招聘团队 · 书面简历评审' },
   exam_author: { name: '笔试命题官', title: '技术评测 · 在线笔试' },
   tech_interviewer: { name: '技术面试官', title: '研发团队 · 技术评估' },
   hiring_manager: { name: '用人经理', title: '业务负责人 · 主管面' },
@@ -58,6 +58,9 @@ const evaluation = computed(() => room.value?.evaluation)
 const pendingTransition = computed(() => room.value?.pendingTransition)
 const messages = computed(() => room.value?.messages ?? [])
 const isReview = computed(() => Boolean(reviewRequested.value || room.value?.isReview))
+const isResumeScreen = computed(() =>
+  Boolean(stageInfo.value && !stageRequiresDialogue(stageInfo.value.kind)),
+)
 const roleMeta = computed(() => {
   const role = stageInfo.value?.role ?? ''
   return ROLE_LABELS[role] ?? { name: '面试官', title: stageInfo.value?.title ?? '招聘流程' }
@@ -66,6 +69,7 @@ const roleMeta = computed(() => {
 const canInput = computed(
   () =>
     Boolean(room.value) &&
+    !isResumeScreen.value &&
     !isReview.value &&
     !evaluation.value &&
     !startingStage.value &&
@@ -113,7 +117,11 @@ async function loadRoom(): Promise<void> {
     if (token !== loadToken) return
     applyRoom(loaded)
 
-    if (loaded.needsOpening && !reviewRequested.value) {
+    if (
+      loaded.needsOpening &&
+      stageRequiresDialogue(loaded.stage.kind) &&
+      !reviewRequested.value
+    ) {
       loadingRoom.value = false
       startingStage.value = true
       try {
@@ -161,7 +169,11 @@ async function retryStart(): Promise<void> {
   } catch (error) {
     if (token !== loadToken) return
     actionError.value =
-      error instanceof ApiError ? error.message : '生成首轮问题失败，请重试。'
+      error instanceof ApiError
+        ? error.message
+        : isResumeScreen.value
+          ? '简历初筛评估失败，请点击重试。'
+          : '生成首轮问题失败，请重试。'
   } finally {
     if (token === loadToken) {
       startingStage.value = false
@@ -342,7 +354,13 @@ async function declineNextStage(): Promise<void> {
               {{ stageInfo.focus.join(' / ') || '综合评估' }}
             </dd>
           </div>
-          <div>
+          <div v-if="isResumeScreen">
+            <dt class="text-[0.62rem] text-ink-faint">评估方式</dt>
+            <dd class="mt-1 text-[0.76rem]">
+              {{ evaluation ? `已完成（${evaluation.total} / 100）` : '模型书面初筛（无需作答）' }}
+            </dd>
+          </div>
+          <div v-else>
             <dt class="text-[0.62rem] text-ink-faint">对话轮次</dt>
             <dd class="mt-1 font-mono text-[0.76rem]">
               {{ stageInfo.userRounds }} / {{ stageInfo.maxRounds }} 轮（至少 {{ stageInfo.minRounds }} 轮）
@@ -365,11 +383,15 @@ async function declineNextStage(): Promise<void> {
             </p>
             <p class="mt-1 text-[0.7rem] leading-5 text-ink-soft">
               {{
-                application.status === 'withdrawn'
-                  ? '你已拒绝后续流程，此处保留该阶段的真实对话与模型评分供回顾。'
-                  : application.status === 'rejected'
-                    ? '本流程未通过评估，此处保留该阶段的真实对话与模型评分供复盘。'
-                    : '这是已完成阶段的真实对话与模型评分记录，仅供回顾。'
+                isResumeScreen
+                  ? evaluation && !evaluation.passed
+                    ? '本阶段简历初筛未达通过线，此处保留模型评分与评估依据供复盘。'
+                    : '这是该投递的简历初筛模型评估记录，包含各维度评分与总评，仅供回顾。'
+                  : application.status === 'withdrawn'
+                    ? '你已拒绝后续流程，此处保留该阶段的真实对话与模型评分供回顾。'
+                    : application.status === 'rejected'
+                      ? '本流程未通过评估，此处保留该阶段的真实对话与模型评分供复盘。'
+                      : '这是已完成阶段的真实对话与模型评分记录，仅供回顾。'
               }}
             </p>
           </div>
@@ -381,17 +403,64 @@ async function declineNextStage(): Promise<void> {
           >
             <span>{{ actionError }}</span>
             <button
-              v-if="room.needsOpening && !startingStage"
+              v-if="
+                (room.needsOpening || (isResumeScreen && !evaluation && !isReview)) &&
+                !startingStage
+              "
               type="button"
               class="btn-line py-1 text-[0.68rem]"
               @click="retryStart"
             >
-              重新生成首问
+              {{ isResumeScreen ? '重新发起评估' : '重新生成首问' }}
             </button>
           </div>
 
-          <!-- 对话记录面板 -->
-          <div class="border border-line bg-paper-light">
+          <!-- 简历初筛待评估面板（纯模型书面评审，无候选人问答） -->
+          <section
+            v-if="isResumeScreen && !evaluation"
+            class="border border-line bg-paper-light"
+          >
+            <div
+              class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 text-[0.66rem] text-ink-faint sm:px-6"
+            >
+              <span>简历初筛 / RESUME SCREENING</span>
+              <span>书面评估 · 无需作答</span>
+            </div>
+
+            <div v-if="startingStage" class="px-6 py-12 text-center">
+              <p class="font-display text-xl">{{ roleMeta.name }}正在评估简历匹配度…</p>
+              <p class="mt-2 mx-auto max-w-lg text-[0.74rem] leading-6 text-ink-soft">
+                系统正在结合你投递的简历「{{ application.resumeTitle }}」、候选人基本资料与岗位要求进行各维度评分，请稍候。
+              </p>
+            </div>
+
+            <div
+              v-else-if="!isReview && application.status === 'active'"
+              class="px-6 py-10 sm:px-8 sm:py-12"
+            >
+              <p class="font-display text-2xl text-ink">待发起简历初筛评估</p>
+              <p class="mt-3 max-w-xl text-sm leading-7 text-ink-soft">
+                本阶段仅由模型对所投简历「{{ application.resumeTitle }}」与「{{
+                  application.jobTitle
+                }}」岗位要求进行书面匹配度评估，无需候选人参与对话或回答问题。
+              </p>
+              <div class="mt-6 flex flex-wrap items-center gap-3">
+                <button type="button" class="btn-solid" @click="retryStart">
+                  开始初筛评估
+                </button>
+                <span class="text-[0.68rem] text-ink-faint">
+                  评估完成后将展示各维度分数与评语，届时可选择接受或拒绝进入下一流程。
+                </span>
+              </div>
+            </div>
+
+            <div v-else class="px-6 py-10 text-center text-sm text-ink-soft">
+              <p>该阶段尚未生成简历初筛评估记录。</p>
+            </div>
+          </section>
+
+          <!-- 对话记录面板（仅交互式笔试/面试/Offer 沟通阶段显示） -->
+          <div v-else-if="!isResumeScreen" class="border border-line bg-paper-light">
             <div
               class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 text-[0.66rem] text-ink-faint sm:px-6"
             >
@@ -501,7 +570,11 @@ async function declineNextStage(): Promise<void> {
             <div
               class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 text-[0.66rem] text-ink-faint sm:px-6"
             >
-              <span>阶段评估报告 / STAGE EVALUATION</span>
+              <span>{{
+                isResumeScreen
+                  ? '简历初筛评估报告 / RESUME SCREENING'
+                  : '阶段评估报告 / STAGE EVALUATION'
+              }}</span>
               <span
                 class="border px-2 py-0.5 text-[0.62rem]"
                 :class="
@@ -568,7 +641,11 @@ async function declineNextStage(): Promise<void> {
                   本阶段已通过，是否进入「{{ pendingTransition.nextStageTitle }}」？
                 </p>
                 <p class="mt-2 text-[0.72rem] leading-5 text-paper-light/70">
-                  接受后将立即推进至下一流程并开启新阶段提问；若选择拒绝，本次投递将标记为已撤回并结束后续流程。
+                  {{
+                    stageRequiresDialogue(pendingTransition.nextStageKind)
+                      ? '接受后将立即推进至下一流程并准备对应阶段提问；若选择拒绝，本次投递将标记为已撤回并结束后续流程。'
+                      : '接受后将立即推进至下一流程；若选择拒绝，本次投递将标记为已撤回并结束后续流程。'
+                  }}
                 </p>
 
                 <div class="mt-4 flex flex-wrap items-center gap-2.5">
@@ -699,7 +776,12 @@ async function declineNextStage(): Promise<void> {
 
           <section class="border border-line p-4">
             <p class="text-[0.64rem] text-ink-faint">评估说明</p>
-            <ul class="mt-3 space-y-2 text-[0.66rem] leading-5 text-ink-soft">
+            <ul v-if="isResumeScreen" class="mt-3 space-y-2 text-[0.66rem] leading-5 text-ink-soft">
+              <li>· 本阶段仅由模型对所投简历与岗位要求做书面评估，无需候选人作答。</li>
+              <li>· 各考核维度独立打分，加权总分与是否通过由系统计算。</li>
+              <li>· 初筛通过后，可自主决定接受进入下一流程或拒绝结束投递。</li>
+            </ul>
+            <ul v-else class="mt-3 space-y-2 text-[0.66rem] leading-5 text-ink-soft">
               <li>· 模型按各考核维度独立打分，总分与是否通过由系统计算。</li>
               <li>· 评估通过后，可自主决定接受进入下一流程或拒绝结束投递。</li>
               <li>· 评估未达通过线时，流程自动结束并保留完整复盘记录。</li>

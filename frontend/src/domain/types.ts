@@ -18,15 +18,6 @@ export const STAGE_LABELS: Record<StageKey, string> = {
   offer: 'Offer',
 }
 
-export const STAGE_NOTES: Record<StageKey, string> = {
-  hr_screen: 'HR 视角',
-  exam: '限时作答',
-  tech_interview: '项目深挖',
-  manager_interview: '业务判断',
-  hrbp_interview: '动机与匹配',
-  offer: '谈薪与选择',
-}
-
 export type ProjectStatus = 'open' | 'closed'
 
 export interface RecruitmentProject {
@@ -296,6 +287,11 @@ export function stageIndex(stage: StageKey): number {
   return STAGE_ORDER.indexOf(stage)
 }
 
+/** 当前阶段类型是否需要候选人对话作答；`hr_screen`（简历初筛）由模型直接书面评估。 */
+export function stageRequiresDialogue(kind: StageKind): boolean {
+  return kind !== 'hr_screen'
+}
+
 /** 当前阶段是否由候选人操作（进行中）；包括简历初筛与 Offer 沟通阶段。 */
 export function actionableStage(application: Application): StageKey | undefined {
   if (application.status !== 'active') {
@@ -327,7 +323,7 @@ export function formatDateLong(value: string): string {
   }).format(date)
 }
 
-/** 团队规模枚举；与后端 COMPANY_SIZES 严格一致，表单下拉与草稿生成共用。 */
+/** 团队规模枚举；与后端 COMPANY_SIZES 严格一致。 */
 export const COMPANY_SIZE_OPTIONS = [
   '50 人以下',
   '50–200 人',
@@ -335,6 +331,67 @@ export const COMPANY_SIZE_OPTIONS = [
   '500–2000 人',
   '2000 人以上',
 ] as const
+
+/** 新建招聘项目或补建标准流程时的默认三阶段预设（简历初筛 → 技术面试 → Offer 沟通）。 */
+export function defaultTemplateStages(): PipelineStage[] {
+  return [
+    {
+      position: 0,
+      kind: 'hr_screen',
+      title: '简历初筛',
+      minRounds: 0,
+      maxRounds: 0,
+      rubric: {
+        passScore: 60,
+        dimensions: [
+          { key: 'match', label: '岗位匹配', weight: 100, criteria: '简历与岗位要求的匹配程度。' },
+        ],
+      },
+    },
+    {
+      position: 1,
+      kind: 'tech_interview',
+      title: '技术面试',
+      minRounds: 2,
+      maxRounds: 4,
+      rubric: {
+        passScore: 70,
+        dimensions: [
+          {
+            key: 'fundamentals',
+            label: '专业基础',
+            weight: 60,
+            criteria: '专业知识与问题分析的扎实程度。',
+          },
+          {
+            key: 'communication',
+            label: '沟通表达',
+            weight: 40,
+            criteria: '思路表达清晰，能说清取舍。',
+          },
+        ],
+      },
+    },
+    {
+      position: 2,
+      kind: 'offer',
+      title: 'Offer 沟通',
+      minRounds: 1,
+      maxRounds: 2,
+      rubric: {
+        passScore: 60,
+        dimensions: [
+          {
+            key: 'expectation',
+            label: '期望匹配',
+            weight: 100,
+            criteria: '薪资、地点与到岗时间是否达成一致。',
+          },
+        ],
+      },
+    },
+  ]
+}
 
 /** 品牌色枚举；与后端 COMPANY_ACCENTS 严格一致，只允许点选，不允许自由输入。 */
 export const ACCENT_OPTIONS = [

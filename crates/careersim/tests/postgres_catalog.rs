@@ -6,10 +6,7 @@
 
 mod support;
 
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use careersim::{
     account::{
@@ -34,7 +31,7 @@ use careersim::{
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
-use support::CleanupGuard;
+use support::{CleanupGuard, unique_suffix};
 
 async fn setup() -> Option<(AccountService, CatalogService, CleanupGuard)> {
     let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -58,13 +55,6 @@ async fn setup() -> Option<(AccountService, CatalogService, CleanupGuard)> {
     ))
 }
 
-fn unique_suffix() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_millis()
-}
-
 async fn new_user(service: &AccountService, cleanup: &mut CleanupGuard, tag: &str) -> UserId {
     let user = service
         .register(RegisterInput {
@@ -79,12 +69,13 @@ async fn new_user(service: &AccountService, cleanup: &mut CleanupGuard, tag: &st
 }
 
 fn stage(position: u16, kind: &str, title: &str) -> StageDefinition {
+    let (min_rounds, max_rounds) = if kind == "hr_screen" { (0, 0) } else { (1, 3) };
     serde_json::from_value(json!({
         "position": position,
         "kind": kind,
         "title": title,
-        "minRounds": 1,
-        "maxRounds": 3,
+        "minRounds": min_rounds,
+        "maxRounds": max_rounds,
         "rubric": {
             "passScore": 60,
             "dimensions": [
@@ -636,7 +627,7 @@ async fn import_template_roundtrip() {
             "projectKey": "p1",
             "name": "校招主流程",
             "stages": [
-                {"position": 0, "kind": "hr_screen", "title": "HR 初筛", "minRounds": 1, "maxRounds": 3,
+                {"position": 0, "kind": "hr_screen", "title": "简历初筛", "minRounds": 0, "maxRounds": 0,
                  "rubric": {"passScore": 60, "dimensions": [
                      {"key": "communication", "label": "沟通表达", "weight": 100, "criteria": "表达清晰"}]}},
                 {"position": 1, "kind": "offer", "title": "Offer 沟通", "minRounds": 1, "maxRounds": 2,

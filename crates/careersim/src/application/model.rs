@@ -162,7 +162,7 @@ pub enum ApplicationError {
     ResumeNotFound,
     #[error("session not found")]
     SessionNotFound,
-    #[error("application already exists for this job")]
+    #[error("active application already exists for this job")]
     Conflict,
     #[error("invalid application state: {0}")]
     InvalidState(String),

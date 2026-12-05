@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 
 import { companiesApi } from '@/api/endpoints/companies'
+import type { CompanyTemplatePayload } from '@/api/types'
 import { useCompanyCatalogStore } from '@/stores/companyCatalog'
 import {
   ACCENT_OPTIONS,
@@ -18,12 +19,6 @@ const preview = ref(false)
 const errors = ref<string[]>([])
 const notice = ref('')
 const validating = ref(false)
-
-// 智能生成卡片（弹层）
-const showAiCard = ref(false)
-const prompt = ref('')
-const generating = ref(false)
-const generateError = ref('')
 
 const form = ref({
   name: '',
@@ -61,7 +56,7 @@ function resetResult() {
 }
 
 // 表单 → CompanyTemplateV1；招聘项目、流程和岗位在公司保存后再单独维护。
-function buildTemplate() {
+function buildTemplate(): CompanyTemplatePayload {
   return {
     schemaVersion: 1,
     company: {
@@ -79,35 +74,6 @@ function buildTemplate() {
     projects: [],
     pipelines: [],
     jobs: [],
-  }
-}
-
-function clampText(value: unknown, max: number): string {
-  return [...String(value ?? '')].slice(0, max).join('')
-}
-
-// 模板对象 → 表单；智能生成草稿与导入模板都从这里进表单，超长值与非法枚举一律收敛。
-function loadIntoForm(template: Record<string, unknown>) {
-  const company = (template.company ?? {}) as Record<string, unknown>
-  const size = String(company.size ?? '')
-  const accent = String(company.accent ?? '')
-  form.value = {
-    name: clampText(company.name, TEMPLATE_LIMITS.name),
-    englishName: clampText(company.englishName, TEMPLATE_LIMITS.englishName),
-    industry: clampText(company.industry, TEMPLATE_LIMITS.industry),
-    city: clampText(company.city, TEMPLATE_LIMITS.city),
-    size: COMPANY_SIZE_OPTIONS.some((option) => option === size) ? size : '100–499 人',
-    tagline: clampText(company.tagline, TEMPLATE_LIMITS.tagline),
-    description: clampText(company.description, TEMPLATE_LIMITS.description),
-    highlights: Array.isArray(company.highlights)
-      ? (company.highlights as unknown[])
-          .slice(0, TEMPLATE_LIMITS.highlightItems)
-          .map((item) => clampText(item, TEMPLATE_LIMITS.highlightItem))
-      : [],
-    logoText: clampText(company.logoText, TEMPLATE_LIMITS.logoText),
-    accent: ACCENT_OPTIONS.some((option) => option.value === accent)
-      ? accent
-      : (DEFAULT_ACCENT as string),
   }
 }
 
@@ -129,28 +95,6 @@ async function validate() {
     errors.value = [error instanceof Error ? error.message : '模板校验失败，请稍后重试。']
   } finally {
     validating.value = false
-  }
-}
-
-async function generate() {
-  if (!prompt.value.trim() || generating.value) {
-    return
-  }
-  generating.value = true
-  generateError.value = ''
-  try {
-    const draft = await companiesApi.generateTemplate(prompt.value)
-    loadIntoForm(draft)
-    showAiCard.value = false
-    await validate()
-    if (!errors.value.length) {
-      notice.value = '已生成模板草稿，请检查字段后保存。'
-    }
-  } catch (error) {
-    generateError.value =
-      error instanceof Error ? error.message : '生成失败，请调整提示词后重试。'
-  } finally {
-    generating.value = false
   }
 }
 
@@ -294,10 +238,11 @@ async function save() {
           <div class="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4">
             <button
               type="button"
+              disabled
+              title="智能生成暂不可用"
               class="btn-line py-1.5 text-[0.7rem]"
-              @click="showAiCard = true"
             >
-              ✦ 智能生成
+              ✦ 智能生成（暂不可用）
             </button>
             <div class="flex flex-wrap gap-2">
               <button
@@ -342,52 +287,6 @@ async function save() {
             <span>{{ error }}</span>
           </li>
         </ul>
-      </div>
-    </div>
-
-    <!-- 智能生成弹卡 -->
-    <div
-      v-if="showAiCard"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 p-4"
-      @click.self="showAiCard = false"
-    >
-      <div class="w-full max-w-xl border border-ink bg-paper p-5" role="dialog" aria-modal="true" aria-label="智能生成模板">
-        <div class="flex items-baseline justify-between border-b border-line pb-2">
-          <h2 class="font-display text-xl">智能生成</h2>
-          <button
-            type="button"
-            class="text-[0.7rem] text-ink-soft transition hover:text-vermilion"
-            aria-label="关闭智能生成"
-            @click="showAiCard = false"
-          >
-            ✕
-          </button>
-        </div>
-        <label for="template-prompt" class="mt-4 block text-[0.62rem] text-ink-faint">提示词</label>
-        <textarea
-          id="template-prompt"
-          v-model="prompt"
-          rows="3"
-          class="field mt-1.5 w-full text-[0.78rem] leading-6"
-          placeholder="例如：一家在深圳做消费级机器人的公司，2026 秋招，招嵌入式工程师、机器人算法和硬件测试实习生。"
-          @input="generateError = ''"
-        />
-        <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
-          <p class="text-[0.62rem] text-ink-faint">
-            描述公司、行业、城市与想招的岗位，生成后填入上方表单，仍可手动修改。
-          </p>
-          <button
-            type="button"
-            class="btn-solid py-1.5 text-[0.7rem]"
-            :disabled="generating || !prompt.trim()"
-            @click="generate"
-          >
-            {{ generating ? '生成中…' : '生成草稿 →' }}
-          </button>
-        </div>
-        <p v-if="generateError" role="alert" class="mt-2 text-[0.66rem] text-vermilion">
-          {{ generateError }}
-        </p>
       </div>
     </div>
   </div>

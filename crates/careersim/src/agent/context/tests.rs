@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 fn position_for_test(name: &str) -> u16 {
     match name {
-        "hr" | "hr_screen" => 0,
+        "hr" | "hr_screen" | "tech_0" => 0,
         "exam" | "tech_1" => 1,
         "tech_2" | "offer_1" => 2,
         "offer" => 1,
@@ -76,10 +76,10 @@ fn stage(key: &str, kind: StageKind, min_rounds: u8, max_rounds: u8) -> StageDef
     }
 }
 
-/// hr_screen + offer 两阶段流水线；offer 阶段固定 1..=2 轮。
+/// tech_0 + offer 两阶段对话流水线；offer 阶段固定 1..=2 轮。
 fn pipeline() -> PipelineDefinition {
     PipelineDefinition::parse(vec![
-        stage("hr_screen", StageKind::HrScreen, 1, 4),
+        stage("tech_0", StageKind::TechInterview, 1, 4),
         stage("offer", StageKind::Offer, 1, 2),
     ])
     .unwrap()
@@ -115,7 +115,7 @@ fn service() -> StoreSessionService {
 async fn projects_only_current_stage_with_round_notes() {
     let sessions = service();
     let mut session = sessions
-        .create(binding(), stage_ref("hr_screen", StageKind::HrScreen))
+        .create(binding(), stage_ref("tech_0", StageKind::TechInterview))
         .await
         .unwrap();
 
@@ -155,8 +155,8 @@ async fn projects_only_current_stage_with_round_notes() {
             &mut session,
             &[SessionEventKind::StageCompleted {
                 turn_id: crate::agent::TurnId(1),
-                stage_position: position_for_test("hr_screen"),
-                stage_kind: StageKind::HrScreen,
+                stage_position: position_for_test("tech_0"),
+                stage_kind: StageKind::TechInterview,
                 evaluation: StageEvaluation {
                     dimensions: Vec::new(),
                     total: Score::new(75).unwrap(),
@@ -203,8 +203,8 @@ async fn projects_only_current_stage_with_round_notes() {
     let session = sessions.load(session.id).await.unwrap();
     let mut ctx = turn_ctx("offer", StageBrief::default());
     ctx.prior = vec![super::PriorStageSummary {
-        stage_position: position_for_test("hr_screen"),
-        stage_kind: StageKind::HrScreen,
+        stage_position: position_for_test("tech_0"),
+        stage_kind: StageKind::TechInterview,
         total: Score::new(75).unwrap(),
         passed: true,
         summary: "首轮通过".to_owned(),
@@ -247,7 +247,7 @@ async fn projects_only_current_stage_with_round_notes() {
 async fn pairs_tool_results_and_drops_orphans() {
     let sessions = service();
     let mut session = sessions
-        .create(binding(), stage_ref("hr_screen", StageKind::HrScreen))
+        .create(binding(), stage_ref("tech_0", StageKind::TechInterview))
         .await
         .unwrap();
     sessions
@@ -297,7 +297,7 @@ async fn pairs_tool_results_and_drops_orphans() {
         .unwrap();
 
     let session = sessions.load(session.id).await.unwrap();
-    let ctx = turn_ctx("hr_screen", StageBrief::default());
+    let ctx = turn_ctx("tech_0", StageBrief::default());
     let request = DefaultContextBuilder
         .build(&session, &ctx, &[], BuildOptions::default())
         .await
@@ -331,7 +331,7 @@ async fn pairs_tool_results_and_drops_orphans() {
 async fn tiny_budget_returns_budget_too_small() {
     let sessions = service();
     let mut session = sessions
-        .create(binding(), stage_ref("hr_screen", StageKind::HrScreen))
+        .create(binding(), stage_ref("tech_0", StageKind::TechInterview))
         .await
         .unwrap();
     sessions
@@ -344,7 +344,7 @@ async fn tiny_budget_returns_budget_too_small() {
         .await
         .unwrap();
     let session = sessions.load(session.id).await.unwrap();
-    let ctx = turn_ctx("hr_screen", StageBrief::default());
+    let ctx = turn_ctx("tech_0", StageBrief::default());
 
     // 预算小到连系统提示都放不下（输出预留后为 0）。
     let result = DefaultContextBuilder
@@ -366,7 +366,7 @@ async fn tiny_budget_returns_budget_too_small() {
 async fn budget_truncates_briefs_but_keeps_conversation() {
     let sessions = service();
     let mut session = sessions
-        .create(binding(), stage_ref("hr_screen", StageKind::HrScreen))
+        .create(binding(), stage_ref("tech_0", StageKind::TechInterview))
         .await
         .unwrap();
     sessions
@@ -391,7 +391,7 @@ async fn budget_truncates_briefs_but_keeps_conversation() {
     brief.job.description = "长".repeat(1000);
     brief.company.description = "司".repeat(1000);
     brief.resume.summary = "历".repeat(1000);
-    let ctx = turn_ctx("hr_screen", brief);
+    let ctx = turn_ctx("tech_0", brief);
 
     let request = DefaultContextBuilder
         .build(
@@ -428,7 +428,7 @@ async fn budget_truncates_briefs_but_keeps_conversation() {
 async fn request_prefix_is_stable_across_rounds() {
     let sessions = service();
     let mut session = sessions
-        .create(binding(), stage_ref("hr_screen", StageKind::HrScreen))
+        .create(binding(), stage_ref("tech_0", StageKind::TechInterview))
         .await
         .unwrap();
     sessions
@@ -448,7 +448,7 @@ async fn request_prefix_is_stable_across_rounds() {
         .await
         .unwrap();
 
-    let ctx = turn_ctx("hr_screen", StageBrief::default());
+    let ctx = turn_ctx("tech_0", StageBrief::default());
     let session_before = sessions.load(session.id).await.unwrap();
     let first = DefaultContextBuilder
         .build(&session_before, &ctx, &[], BuildOptions::default())
@@ -482,4 +482,93 @@ async fn request_prefix_is_stable_across_rounds() {
     assert!(matches!(first.tool_choice, crate::llm::ToolChoice::Auto));
     assert_eq!(first.temperature, None);
     assert_eq!(first.max_tokens, None);
+}
+
+#[tokio::test]
+async fn resume_screen_context_keeps_only_active_turn_and_omits_round_notes() {
+    let sessions = service();
+    let mut session = sessions
+        .create(binding(), stage_ref("hr_screen", StageKind::HrScreen))
+        .await
+        .unwrap();
+
+    // 历史遗留回合（如失败重试前的回合）不应进入无对话初筛上下文。
+    sessions
+        .append(
+            &mut session,
+            &[
+                SessionEventKind::TurnStarted {
+                    turn_id: crate::agent::TurnId(1),
+                },
+                SessionEventKind::AssistantMessage {
+                    turn_id: crate::agent::TurnId(1),
+                    content: "历史遗留提问不应出现".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                SessionEventKind::TurnEnded {
+                    turn_id: crate::agent::TurnId(1),
+                    reason: crate::agent::TurnEndReason::Error,
+                    steps: 1,
+                    error: Some("evaluation_failed".to_owned()),
+                },
+                SessionEventKind::TurnStarted {
+                    turn_id: crate::agent::TurnId(2),
+                },
+                SessionEventKind::UserMessage {
+                    turn_id: crate::agent::TurnId(2),
+                    content: "系统引导：请开始书面初筛评估".to_owned(),
+                    source: crate::agent::UserMessageSource::System,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let screening_pipeline = PipelineDefinition::parse(vec![
+        stage("hr_screen", StageKind::HrScreen, 0, 0),
+        stage("offer", StageKind::Offer, 1, 2),
+    ])
+    .unwrap();
+    let ctx = TurnContext {
+        stage: screening_pipeline.get(0).unwrap().clone(),
+        pipeline: screening_pipeline,
+        brief: StageBrief::default(),
+        prior: Vec::new(),
+        offer_policy: offer_policy(),
+    };
+    let loaded = sessions.load(session.id).await.unwrap();
+    let request = DefaultContextBuilder
+        .build(
+            &loaded,
+            &ctx,
+            &[],
+            BuildOptions {
+                evaluation_mode: true,
+                ..BuildOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 2);
+    assert!(matches!(&request.messages[0], Message::System { .. }));
+    assert!(
+        !request
+            .messages
+            .iter()
+            .any(|message| message.text().contains("历史遗留提问不应出现"))
+    );
+    assert!(
+        !request
+            .messages
+            .iter()
+            .any(|message| message.text().contains("当前为第"))
+    );
+    assert_eq!(
+        request.messages[1],
+        Message::User {
+            content: "系统引导：请开始书面初筛评估".to_owned()
+        }
+    );
 }

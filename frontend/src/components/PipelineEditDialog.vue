@@ -3,7 +3,7 @@ import { reactive, ref } from 'vue'
 
 import { companiesApi } from '@/api/endpoints/companies'
 import type { PipelinePayload, StageDefinitionPayload } from '@/api/types'
-import { STAGE_LABELS } from '@/domain/types'
+import { STAGE_LABELS, stageRequiresDialogue } from '@/domain/types'
 import type { PipelineInfo, StageKind } from '@/domain/types'
 
 const props = defineProps<{
@@ -24,16 +24,27 @@ const stageKinds: StageKind[] = [
 ]
 
 function defaultStage(kind: StageKind = 'hr_screen'): StageDefinitionPayload {
+  const dialogue = stageRequiresDialogue(kind)
   return {
     position: 0,
     kind,
     title: STAGE_LABELS[kind],
-    minRounds: 1,
-    maxRounds: 3,
+    minRounds: dialogue ? 1 : 0,
+    maxRounds: dialogue ? 3 : 0,
     rubric: {
       passScore: 60,
       dimensions: [{ key: 'overall', label: '综合表现', weight: 100, criteria: '' }],
     },
+  }
+}
+
+function handleKindChange(stage: StageDefinitionPayload) {
+  if (!stageRequiresDialogue(stage.kind as StageKind)) {
+    stage.minRounds = 0
+    stage.maxRounds = 0
+  } else if (stage.minRounds < 1 || stage.maxRounds < stage.minRounds) {
+    stage.minRounds = 1
+    stage.maxRounds = 3
   }
 }
 
@@ -130,14 +141,18 @@ function validateStages(): string | undefined {
     if ([...stage.title.trim()].length > 40) {
       return `${label}的阶段标题超过 40 个字符。`
     }
-    if (
-      !Number.isInteger(stage.minRounds) ||
-      !Number.isInteger(stage.maxRounds) ||
-      stage.minRounds < 1 ||
-      stage.maxRounds < stage.minRounds ||
-      stage.maxRounds > 20
-    ) {
-      return `${label}的轮次设置无效，必须满足 1 ≤ 最少轮次 ≤ 最多轮次 ≤ 20。`
+    if (stageRequiresDialogue(stage.kind as StageKind)) {
+      if (
+        !Number.isInteger(stage.minRounds) ||
+        !Number.isInteger(stage.maxRounds) ||
+        stage.minRounds < 1 ||
+        stage.maxRounds < stage.minRounds ||
+        stage.maxRounds > 20
+      ) {
+        return `${label}的轮次设置无效，必须满足 1 ≤ 最少轮次 ≤ 最多轮次 ≤ 20。`
+      }
+    } else if (stage.minRounds !== 0 || stage.maxRounds !== 0) {
+      return `${label}为无对话的简历初筛阶段，轮次必须为 0。`
     }
     if (!Number.isInteger(stage.rubric.passScore) || stage.rubric.passScore < 0 || stage.rubric.passScore > 100) {
       return `${label}的通过分数必须是 0 到 100 的整数。`
@@ -203,20 +218,25 @@ async function save() {
   try {
     const input: PipelinePayload = {
       name: form.name.trim(),
-      stages: form.stages.map((stage, position) => ({
-        ...stage,
-        position,
-        title: stage.title.trim(),
-        rubric: {
-          ...stage.rubric,
-          dimensions: stage.rubric.dimensions.map((dimension) => ({
-            ...dimension,
-            key: dimension.key.trim(),
-            label: dimension.label.trim(),
-            criteria: dimension.criteria.trim(),
-          })),
-        },
-      })),
+      stages: form.stages.map((stage, position) => {
+        const dialogue = stageRequiresDialogue(stage.kind as StageKind)
+        return {
+          ...stage,
+          position,
+          title: stage.title.trim(),
+          minRounds: dialogue ? stage.minRounds : 0,
+          maxRounds: dialogue ? stage.maxRounds : 0,
+          rubric: {
+            ...stage.rubric,
+            dimensions: stage.rubric.dimensions.map((dimension) => ({
+              ...dimension,
+              key: dimension.key.trim(),
+              label: dimension.label.trim(),
+              criteria: dimension.criteria.trim(),
+            })),
+          },
+        }
+      }),
     }
     if (props.pipeline) {
       await companiesApi.updatePipeline(props.companyId, props.pipeline.id, input)
@@ -293,7 +313,11 @@ async function save() {
             <div class="mt-3 grid gap-3 sm:grid-cols-4">
               <label class="block">
                 <span class="text-[0.6rem] text-ink-faint">阶段类型</span>
-                <select v-model="stage.kind" class="field mt-1 w-full text-[0.7rem]">
+                <select
+                  v-model="stage.kind"
+                  class="field mt-1 w-full text-[0.7rem]"
+                  @change="handleKindChange(stage)"
+                >
                   <option v-for="kind in stageKinds" :key="kind" :value="kind">
                     {{ STAGE_LABELS[kind] }}
                   </option>
@@ -303,14 +327,22 @@ async function save() {
                 <span class="text-[0.6rem] text-ink-faint">阶段标题</span>
                 <input v-model="stage.title" class="field mt-1 w-full text-[0.7rem]" maxlength="40" />
               </label>
-              <label class="block">
-                <span class="text-[0.6rem] text-ink-faint">最少轮次</span>
-                <input v-model.number="stage.minRounds" type="number" min="1" max="20" class="field mt-1 w-full text-[0.7rem]" />
-              </label>
-              <label class="block">
-                <span class="text-[0.6rem] text-ink-faint">最多轮次</span>
-                <input v-model.number="stage.maxRounds" type="number" min="1" max="20" class="field mt-1 w-full text-[0.7rem]" />
-              </label>
+              <template v-if="stageRequiresDialogue(stage.kind as StageKind)">
+                <label class="block">
+                  <span class="text-[0.6rem] text-ink-faint">最少轮次</span>
+                  <input v-model.number="stage.minRounds" type="number" min="1" max="20" class="field mt-1 w-full text-[0.7rem]" />
+                </label>
+                <label class="block">
+                  <span class="text-[0.6rem] text-ink-faint">最多轮次</span>
+                  <input v-model.number="stage.maxRounds" type="number" min="1" max="20" class="field mt-1 w-full text-[0.7rem]" />
+                </label>
+              </template>
+              <div v-else class="sm:col-span-2">
+                <span class="text-[0.6rem] text-ink-faint">评估方式</span>
+                <p class="mt-1 border border-line bg-paper-deep/40 px-2.5 py-1.5 text-[0.7rem] text-ink-soft">
+                  模型书面初筛 · 无需候选人对话作答
+                </p>
+              </div>
               <label class="block">
                 <span class="text-[0.6rem] text-ink-faint">通过分数</span>
                 <input v-model.number="stage.rubric.passScore" type="number" min="0" max="100" class="field mt-1 w-full text-[0.7rem]" />

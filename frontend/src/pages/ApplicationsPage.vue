@@ -5,7 +5,12 @@ import { RouterLink } from 'vue-router'
 import { ApiError } from '@/api/error'
 import CompanyMark from '@/components/CompanyMark.vue'
 import StageRail from '@/components/StageRail.vue'
-import { APPLICATION_STATUS_LABELS, actionableStage, formatDate } from '@/domain/types'
+import {
+  APPLICATION_STATUS_LABELS,
+  actionableStage,
+  formatDate,
+  stageRequiresDialogue,
+} from '@/domain/types'
 import type { Application, ApplicationStatus, Company } from '@/domain/types'
 import { useApplicationsStore } from '@/stores/applications'
 import { useCompanyCatalogStore } from '@/stores/companyCatalog'
@@ -368,7 +373,11 @@ async function handleDeclineNext(application: Application): Promise<void> {
                 :to="{ name: 'interview', params: { applicationId: application.id } }"
                 class="inline-block text-[0.64rem] text-ink-soft underline-offset-4 transition hover:text-vermilion hover:underline"
               >
-                查看完整评分与对话 →
+                {{
+                  stageRequiresDialogue(application.pendingTransition.fromKind)
+                    ? '查看完整评分与对话 →'
+                    : '查看初筛评估报告 →'
+                }}
               </RouterLink>
               <p v-if="decisionError[application.id]" class="text-[0.64rem] text-vermilion">
                 {{ decisionError[application.id] }}

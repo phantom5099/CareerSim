@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 fn position_for_test(name: &str) -> u16 {
     match name {
-        "hr" | "hr_screen" => 0,
+        "hr" | "hr_screen" | "tech_0" => 0,
         "exam" | "tech_1" => 1,
         "tech_2" | "offer_1" => 2,
         "offer" => 1,
@@ -84,6 +84,10 @@ fn stage_ref(key: &str, kind: StageKind) -> StageRef {
 }
 
 fn initial() -> StageRef {
+    stage_ref("tech_0", StageKind::TechInterview)
+}
+
+fn screening_initial() -> StageRef {
     stage_ref("hr_screen", StageKind::HrScreen)
 }
 
@@ -122,10 +126,18 @@ fn stage(key: &str, kind: StageKind, min_rounds: u8, max_rounds: u8) -> StageDef
     }
 }
 
-/// hr_screen + offer 两阶段流水线；offer 阶段固定 1..=2 轮。
+/// tech_0 + offer 两阶段对话流水线；offer 阶段固定 1..=2 轮。
 fn pipeline(min_rounds: u8, max_rounds: u8) -> PipelineDefinition {
     PipelineDefinition::parse(vec![
-        stage("hr_screen", StageKind::HrScreen, min_rounds, max_rounds),
+        stage("tech_0", StageKind::TechInterview, min_rounds, max_rounds),
+        stage("offer", StageKind::Offer, 1, 2),
+    ])
+    .unwrap()
+}
+
+fn screening_pipeline() -> PipelineDefinition {
+    PipelineDefinition::parse(vec![
+        stage("hr_screen", StageKind::HrScreen, 0, 0),
         stage("offer", StageKind::Offer, 1, 2),
     ])
     .unwrap()
@@ -252,7 +264,7 @@ async fn creates_sessions_with_binding_and_initial_stage() {
 async fn stage_mismatch_is_rejected_without_writing_events() {
     let harness = harness(vec![reply("不应被调用")]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    // 上下文声称处于 offer 阶段，而会话仍在 hr_screen。
+    // 上下文声称处于 offer 阶段，而会话仍在 tech_0。
     let ctx = turn_ctx(pipeline(1, 4), "offer");
 
     let result = harness
@@ -272,14 +284,14 @@ async fn stage_mismatch_is_rejected_without_writing_events() {
 async fn stage_kind_change_on_same_position_is_rejected() {
     let harness = harness(vec![reply("不应被调用")]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    // 流水线版本把同名阶段 hr_screen 从 hr_screen 改成 exam：
+    // 流水线版本把位置 0 的阶段从 tech_interview 改成 exam：
     // position 相同但 kind 不同，事件 kind 必须与实际所用 rubric 一致，必须拒绝。
     let changed = PipelineDefinition::parse(vec![
-        stage("hr_screen", StageKind::Exam, 1, 4),
+        stage("tech_0", StageKind::Exam, 1, 4),
         stage("offer", StageKind::Offer, 1, 2),
     ])
     .unwrap();
-    let ctx = turn_ctx(changed, "hr_screen");
+    let ctx = turn_ctx(changed, "tech_0");
 
     let result = harness
         .agent
@@ -294,7 +306,7 @@ async fn stage_kind_change_on_same_position_is_rejected() {
 async fn plain_turn_records_lifecycle_usage_and_context() {
     let harness = harness(vec![reply("你好，请介绍一下你的项目经历。")]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -380,7 +392,7 @@ async fn evaluation_succeeds_and_appends_batch_in_order() {
         &valid_args(),
     )]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -392,7 +404,7 @@ async fn evaluation_succeeds_and_appends_batch_in_order() {
     let completion = result.stage_completion.expect("stage should complete");
     assert_eq!(completion.turn_id, TurnId(1));
     assert_eq!(completion.record.stage_position, initial().position);
-    assert_eq!(completion.record.stage_kind, StageKind::HrScreen);
+    assert_eq!(completion.record.stage_kind, StageKind::TechInterview);
     assert_eq!(completion.record.evaluation.total.value(), 75);
     assert!(completion.record.evaluation.passed);
     assert_eq!(
@@ -445,8 +457,8 @@ async fn evaluation_succeeds_and_appends_batch_in_order() {
             },
             &SessionEventKind::StageCompleted {
                 turn_id: TurnId(1),
-                stage_position: position_for_test("hr_screen"),
-                stage_kind: StageKind::HrScreen,
+                stage_position: position_for_test("tech_0"),
+                stage_kind: StageKind::TechInterview,
                 evaluation: completion.record.evaluation.clone(),
                 outcome: StageOutcome::Advance {
                     next_stage_position: position_for_test("offer"),
@@ -470,7 +482,7 @@ async fn min_rounds_blocks_then_lets_the_model_continue() {
         reply("我们继续聊聊你的项目吧。"),
     ]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(2, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(2, 4), "tech_0");
 
     let result = harness
         .agent
@@ -513,7 +525,7 @@ async fn invalid_output_consumes_one_repair_then_succeeds() {
         tool_reply("call_2", "complete_stage", &valid_args()),
     ]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -559,7 +571,7 @@ async fn second_invalid_output_ends_turn_without_stage_completed() {
         tool_reply("call_2", "complete_stage", &invalid_args()),
     ]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -635,7 +647,7 @@ async fn mixed_control_and_business_calls_are_rejected_without_executing() {
         8,
     );
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -680,7 +692,7 @@ async fn max_rounds_forces_evaluation_turn() {
         tool_reply("call_eval", "complete_stage", &valid_args()),
     ]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 1), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 1), "tech_0");
 
     let first = harness
         .agent
@@ -813,7 +825,7 @@ async fn offer_stage_without_terms_is_repaired() {
 async fn cancellation_before_start_is_interrupted() {
     let harness = harness(Vec::new());
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
     let cancel = CancellationToken::new();
     cancel.cancel();
 
@@ -853,7 +865,7 @@ async fn max_steps_is_a_normal_result() {
         .unwrap();
     let harness = harness_with(vec![tool_reply("call_1", "lookup", "{}")], tools, 1);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -888,7 +900,7 @@ async fn dangling_turn_is_repaired_on_next_turn() {
         )
         .await
         .unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = harness
         .agent
@@ -926,7 +938,7 @@ async fn busy_session_rejects_second_turn() {
         LoopConfig { max_steps: 8 },
     ));
     let session = sessions.create(binding(), initial()).await.unwrap();
-    let ctx = Arc::new(turn_ctx(pipeline(1, 4), "hr_screen"));
+    let ctx = Arc::new(turn_ctx(pipeline(1, 4), "tech_0"));
     let cancel = CancellationToken::new();
 
     let handle = tokio::spawn({
@@ -968,7 +980,7 @@ async fn model_error_keeps_partial_events() {
         LoopConfig { max_steps: 8 },
     );
     let session = sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 4), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 4), "tech_0");
 
     let result = agent
         .run_turn(session.id, "你好", &ctx, CancellationToken::new())
@@ -1003,7 +1015,7 @@ async fn model_error_keeps_partial_events() {
 async fn opening_turn_generates_first_question_once_and_is_idempotent() {
     let harness = harness(vec![reply("你好，请先简单介绍一下你自己和求职意向。")]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 2), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 2), "tech_0");
 
     let first = harness
         .agent
@@ -1034,7 +1046,7 @@ async fn opening_turn_generates_first_question_once_and_is_idempotent() {
 async fn empty_opening_response_does_not_consume_dialogue_round() {
     let harness = harness(vec![reply("   "), reply("请介绍一个你主导的项目。")]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 2), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 2), "tech_0");
 
     let failed = harness
         .agent
@@ -1064,7 +1076,7 @@ async fn evaluation_mode_repairs_plain_text_then_completes_stage() {
         tool_reply("call_eval", "complete_stage", &valid_args()),
     ]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
-    let ctx = turn_ctx(pipeline(1, 1), "hr_screen");
+    let ctx = turn_ctx(pipeline(1, 1), "tech_0");
 
     harness
         .agent
@@ -1097,17 +1109,17 @@ async fn completed_stage_rejects_new_turn_until_accepted() {
     ]);
     let session = harness.sessions.create(binding(), initial()).await.unwrap();
     let pipe = pipeline(1, 4);
-    let hr_ctx = turn_ctx(pipe.clone(), "hr_screen");
+    let tech_ctx = turn_ctx(pipe.clone(), "tech_0");
 
     harness
         .agent
-        .run_turn(session.id, "你好", &hr_ctx, CancellationToken::new())
+        .run_turn(session.id, "你好", &tech_ctx, CancellationToken::new())
         .await
         .unwrap();
 
     let blocked = harness
         .agent
-        .run_turn(session.id, "继续聊", &hr_ctx, CancellationToken::new())
+        .run_turn(session.id, "继续聊", &tech_ctx, CancellationToken::new())
         .await;
     assert!(matches!(blocked, Err(LoopError::StageAlreadyCompleted)));
 
@@ -1131,4 +1143,136 @@ async fn completed_stage_rejects_new_turn_until_accepted() {
         .unwrap();
     assert_eq!(next.reason, TurnEndReason::Done);
     assert_eq!(next.output, "欢迎进入 Offer 沟通，请问你的期望薪资是？");
+}
+
+#[tokio::test]
+async fn resume_screen_rejects_dialogue_and_opening_turns() {
+    let harness = harness(vec![reply("不应被调用")]);
+    let session = harness
+        .sessions
+        .create(binding(), screening_initial())
+        .await
+        .unwrap();
+    let ctx = turn_ctx(screening_pipeline(), "hr_screen");
+
+    let turn_err = harness
+        .agent
+        .run_turn(session.id, "你好", &ctx, CancellationToken::new())
+        .await;
+    assert!(matches!(
+        turn_err,
+        Err(LoopError::UnsupportedStageOperation {
+            stage_kind: "hr_screen",
+            operation: "run_turn"
+        })
+    ));
+
+    let opening_err = harness
+        .agent
+        .run_opening_turn(session.id, &ctx, CancellationToken::new())
+        .await;
+    assert!(matches!(
+        opening_err,
+        Err(LoopError::UnsupportedStageOperation {
+            stage_kind: "hr_screen",
+            operation: "run_opening_turn"
+        })
+    ));
+
+    // 对话阶段调用 run_stage_evaluation 同样被拒绝。
+    let dialogue_session = harness.sessions.create(binding(), initial()).await.unwrap();
+    let dialogue_ctx = turn_ctx(pipeline(1, 2), "tech_0");
+    let eval_err = harness
+        .agent
+        .run_stage_evaluation(dialogue_session.id, &dialogue_ctx, CancellationToken::new())
+        .await;
+    assert!(matches!(
+        eval_err,
+        Err(LoopError::UnsupportedStageOperation {
+            stage_kind: "tech_interview",
+            operation: "run_stage_evaluation"
+        })
+    ));
+    assert!(harness.llm.requests().is_empty());
+}
+
+#[tokio::test]
+async fn resume_screen_evaluation_completes_without_user_turns_and_is_idempotent() {
+    let harness = harness(vec![
+        // 第 1 次真实调用（取消后）：连续两次非法输出 -> evaluation_failed，不封存阶段
+        tool_reply("call_bad_1", "complete_stage", &invalid_args()),
+        tool_reply("call_bad_2", "complete_stage", &invalid_args()),
+        // 第 2 次重试：正常返回评估结果并封存阶段
+        tool_reply("call_screen", "complete_stage", &valid_args()),
+    ]);
+    let session = harness
+        .sessions
+        .create(binding(), screening_initial())
+        .await
+        .unwrap();
+    let ctx = turn_ctx(screening_pipeline(), "hr_screen");
+
+    // 1. 预先取消的令牌写入 Interrupted，不请求模型、不封存阶段。
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let interrupted = harness
+        .agent
+        .run_stage_evaluation(session.id, &ctx, cancelled)
+        .await
+        .unwrap()
+        .expect("cancelled turn should record interrupted result");
+    assert_eq!(interrupted.reason, TurnEndReason::Interrupted);
+    assert!(interrupted.stage_completion.is_none());
+    assert!(harness.llm.requests().is_empty());
+
+    // 2. 评估修复耗尽后以 Error("evaluation_failed") 结束，不写入 StageCompleted，允许重试。
+    let failed = harness
+        .agent
+        .run_stage_evaluation(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("failed screening evaluation should return error result");
+    assert_eq!(failed.reason, TurnEndReason::Error);
+    assert_eq!(failed.error.as_deref(), Some("evaluation_failed"));
+    assert!(failed.stage_completion.is_none());
+    let after_fail = harness.sessions.load(session.id).await.unwrap();
+    assert!(!after_fail.stage_completed);
+
+    // 3. 重试成功：单回合完成评估并进入待决定态。
+    let evaluated = harness
+        .agent
+        .run_stage_evaluation(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("retried resume screening evaluation should succeed");
+    assert_eq!(evaluated.reason, TurnEndReason::Done);
+    let completion = evaluated.stage_completion.expect("stage should complete");
+    assert_eq!(completion.record.stage_kind, StageKind::HrScreen);
+    assert_eq!(completion.record.evaluation.total.value(), 75);
+    assert!(completion.record.evaluation.passed);
+
+    // 4. 已完成初筛再次触发保持幂等，不重复请求模型。
+    let repeat = harness
+        .agent
+        .run_stage_evaluation(session.id, &ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(repeat.is_none());
+
+    let requests = harness.llm.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].tool_choice,
+        ToolChoice::Function {
+            name: "complete_stage".to_owned()
+        }
+    );
+    assert_eq!(requests[2].temperature, Some(0.2));
+    // 前序失败回合的工具调用消息不应泄漏进重试评估回合的上下文。
+    assert_eq!(requests[2].messages.len(), 2);
+
+    let loaded = harness.sessions.load(session.id).await.unwrap();
+    assert!(loaded.stage_completed);
+    assert!(loaded.pending_transition.is_some());
+    assert_eq!(crate::agent::session::user_round_in_stage(&loaded), 0);
 }

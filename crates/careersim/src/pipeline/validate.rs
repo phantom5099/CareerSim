@@ -64,15 +64,22 @@ fn validate_stage_fields(stage: &StageDefinition) -> Result<(), PipelineError> {
             reason: format!("title must be 1..={TITLE_MAX_CHARS} characters"),
         });
     }
-    if stage.min_rounds < 1
-        || stage.max_rounds < stage.min_rounds
-        || stage.max_rounds > MAX_ROUNDS_LIMIT
-    {
+    if stage.kind.requires_dialogue() {
+        if stage.min_rounds < 1
+            || stage.max_rounds < stage.min_rounds
+            || stage.max_rounds > MAX_ROUNDS_LIMIT
+        {
+            return Err(PipelineError::InvalidStage {
+                position: stage.position,
+                reason: format!(
+                    "rounds must satisfy 1 <= min_rounds <= max_rounds <= {MAX_ROUNDS_LIMIT}"
+                ),
+            });
+        }
+    } else if stage.min_rounds != 0 || stage.max_rounds != 0 {
         return Err(PipelineError::InvalidStage {
             position: stage.position,
-            reason: format!(
-                "rounds must satisfy 1 <= min_rounds <= max_rounds <= {MAX_ROUNDS_LIMIT}"
-            ),
+            reason: "resume screening stage must have min_rounds = 0 and max_rounds = 0".to_owned(),
         });
     }
     Ok(())

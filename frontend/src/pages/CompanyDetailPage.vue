@@ -15,6 +15,7 @@ import {
   APPLICATION_STATUS_LABELS,
   JOB_STATUS_LABELS,
   PROJECT_STATUS_LABELS,
+  STAGE_LABELS,
   actionableStage,
   effectiveProjectStatus,
   formatDate,
@@ -141,8 +142,16 @@ const statusTone: Record<ApplicationStatus, string> = {
   withdrawn: 'border-line text-ink-faint',
 }
 
-function applicationFor(jobId: string) {
-  return companyApplications.value.find((application) => application.jobId === jobId)
+function activeApplicationFor(jobId: string) {
+  return companyApplications.value.find(
+    (application) => application.jobId === jobId && application.status === 'active',
+  )
+}
+
+function hasEndedApplicationFor(jobId: string): boolean {
+  return companyApplications.value.some(
+    (application) => application.jobId === jobId && application.status !== 'active',
+  )
 }
 
 const jobTypeOptions: string[] = ['校招', '实习', '社招']
@@ -294,9 +303,15 @@ async function confirmApply() {
   applying.value = true
   applyError.value = ''
   try {
-    await applications.applyToJob(company.value, applyTarget.value, resume.id, resume.title)
+    const created = await applications.applyToJob(
+      company.value,
+      applyTarget.value,
+      resume.id,
+      resume.title,
+    )
+    const firstStageLabel = created.stages[0]?.note || STAGE_LABELS[created.currentStage]
     showFlash(
-      `已投递「${applyTarget.value.title}」· 使用简历「${resume.title}」· 流程从 HR 初筛开始`,
+      `已投递「${applyTarget.value.title}」· 使用简历「${resume.title}」· 已进入${firstStageLabel}`,
     )
     applyTarget.value = null
   } catch (error) {
@@ -650,40 +665,45 @@ onBeforeUnmount(() => {
                       所属项目 · {{ projectNameFor(job) }}
                     </p>
                   </div>
-                  <div class="flex items-center gap-2 sm:flex-col sm:items-end sm:justify-center">
-                    <template v-if="company.isOwner">
+                  <div class="flex flex-wrap items-center gap-2 sm:flex-col sm:items-end sm:justify-center">
+                    <RouterLink
+                      v-if="activeApplicationFor(job.id)"
+                      :to="{ name: 'applications' }"
+                      class="btn-line py-1.5 text-[0.7rem]"
+                    >
+                      已投递 · 查看流程
+                    </RouterLink>
+                    <button
+                      v-else-if="(job.status ?? 'open') === 'open'"
+                      type="button"
+                      class="btn-solid py-1.5 text-[0.7rem]"
+                      @click="openApply(job)"
+                    >
+                      {{ hasEndedApplicationFor(job.id) ? '重新投递' : '投递这份岗位' }}
+                    </button>
+                    <span
+                      v-else
+                      class="border border-line px-2 py-1 text-[0.62rem] text-ink-faint"
+                    >
+                      {{ job.status === 'draft' ? '草稿 · 开放后可投' : '已关闭 · 不可投递' }}
+                    </span>
+
+                    <div v-if="company.isOwner" class="flex items-center gap-1.5">
                       <button
                         type="button"
-                        class="btn-line py-1.5 text-[0.7rem]"
+                        class="btn-line px-2.5 py-1 text-[0.66rem]"
                         @click="jobDialog = { mode: 'edit', job }"
                       >
                         编辑
                       </button>
                       <button
                         type="button"
-                        class="btn-line py-1.5 text-[0.7rem]"
+                        class="btn-line px-2.5 py-1 text-[0.66rem]"
                         @click="deleteJob(job)"
                       >
                         删除
                       </button>
-                    </template>
-                    <template v-else>
-                      <RouterLink
-                        v-if="applicationFor(job.id)"
-                        :to="{ name: 'applications' }"
-                        class="btn-line py-1.5 text-[0.7rem]"
-                      >
-                        已投递 · 查看流程
-                      </RouterLink>
-                      <button
-                        v-else
-                        type="button"
-                        class="btn-solid py-1.5 text-[0.7rem]"
-                        @click="openApply(job)"
-                      >
-                        投递这份岗位
-                      </button>
-                    </template>
+                    </div>
                   </div>
                 </article>
 

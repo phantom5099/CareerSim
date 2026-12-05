@@ -2,6 +2,7 @@ import { ApiError } from '../error'
 import { apiFetch } from '../http'
 import type {
   CompanyPatchPayload,
+  CompanyTemplatePayload,
   JobPatchPayload,
   JobPayload,
   PipelinePayload,
@@ -21,18 +22,11 @@ import type {
   ProjectStatus,
   RecruitmentProject,
 } from '@/domain/types'
-import {
-  generateCompanyTemplate,
-  normalizeTemplate,
-  templatePreviewFromV1,
-} from '@/mock/companyImports'
-import { companyTemplateSample } from '@/mock/data/companyTemplates'
 
 /**
  * 公司模板目录 API（S-B04 /catalog）：
  * - 列表按概要返回，详情再逐个拉取补全项目、流水线与岗位；
- * - 模板导入支持 CompanyTemplateV1，旧版扁平格式由 `normalizeTemplate` 升级；
- * - 校验走服务端 dry-run，保存走 import，字段错误透出为中文提示列表。
+ * - 模板录入按 CompanyTemplateV1 校验（dry-run）与保存（import），字段错误透出为中文提示列表。
  */
 
 export interface TemplateStats {
@@ -44,16 +38,14 @@ export interface TemplateStats {
 }
 
 export type CompanyTemplateResult =
-  | { ok: true; company: Company; stats: TemplateStats }
+  | { ok: true; stats: TemplateStats }
   | { ok: false; errors: string[] }
 
 export interface CompaniesApi {
   list(): Promise<Company[]>
   get(id: string): Promise<Company | undefined>
-  templateSample(): Promise<string>
-  validateImport(raw: unknown): Promise<CompanyTemplateResult>
-  importTemplate(raw: unknown): Promise<Company>
-  generateTemplate(prompt: string): Promise<Record<string, unknown>>
+  validateImport(template: CompanyTemplatePayload): Promise<CompanyTemplateResult>
+  importTemplate(template: CompanyTemplatePayload): Promise<Company>
   updateCompany(id: string, patch: CompanyPatchPayload): Promise<Company>
   deleteCompany(id: string): Promise<void>
   createProject(companyId: string, input: ProjectPayload): Promise<RecruitmentProject>
@@ -288,13 +280,7 @@ export const companiesApi: CompaniesApi = {
     }
   },
 
-  async templateSample(): Promise<string> {
-    // 示例模板为本地静态资源；智能生成为客户端启发式草稿工具。
-    return JSON.stringify(companyTemplateSample, null, 2)
-  },
-
-  async validateImport(raw): Promise<CompanyTemplateResult> {
-    const template = normalizeTemplate(raw)
+  async validateImport(template): Promise<CompanyTemplateResult> {
     const body = await apiFetch<{
       ok: boolean
       preview?: TemplateStats
@@ -308,23 +294,16 @@ export const companiesApi: CompaniesApi = {
     }
     return {
       ok: true,
-      company: templatePreviewFromV1(template),
       stats: body.preview,
     }
   },
 
-  async importTemplate(raw): Promise<Company> {
-    const template = normalizeTemplate(raw)
+  async importTemplate(template): Promise<Company> {
     const created = await apiFetch<{ companyId: string }>('/api/v1/companies/import', {
       method: 'POST',
       body: JSON.stringify(template),
     })
     return fetchDetail(created.companyId)
-  },
-
-  async generateTemplate(prompt: string): Promise<Record<string, unknown>> {
-    await new Promise((resolve) => setTimeout(resolve, 700))
-    return generateCompanyTemplate(prompt)
   },
 
   async updateCompany(id: string, patch: CompanyPatchPayload): Promise<Company> {

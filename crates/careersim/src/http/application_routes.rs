@@ -337,7 +337,7 @@ fn next_action(
                 );
             }
             match kind {
-                StageKind::HrScreen => "进入简历初筛 · 等待开始对话".to_owned(),
+                StageKind::HrScreen => "待简历初筛 · 点击开始模型评估".to_owned(),
                 StageKind::Exam => "进入在线笔试 · 等待开始作答".to_owned(),
                 StageKind::Offer => "进入 Offer 沟通 · 等待协商条件".to_owned(),
                 _ => format!("进入{title} · 等待开始面试"),

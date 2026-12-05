@@ -2,11 +2,11 @@
 import { computed, ref, watch } from 'vue'
 
 import { companiesApi } from '@/api/endpoints/companies'
-import { defaultTemplateStages } from '@/mock/data/companyTemplates'
 import {
   JOB_STATUS_LABELS,
   JOB_TYPE_LABELS,
   TEMPLATE_LIMITS,
+  defaultTemplateStages,
 } from '@/domain/types'
 import type {
   Job,
@@ -43,13 +43,18 @@ const initialProjectKey = computed(() => {
   return props.defaultProjectId ?? props.projects[0]?.id ?? ''
 })
 
+const initialPipelineId =
+  props.job?.pipelineId ??
+  props.pipelines.find((pipeline) => pipeline.projectId === initialProjectKey.value)?.id ??
+  ''
+
 const form = ref({
   projectKey: initialProjectKey.value,
-  pipelineId: props.job?.pipelineId ?? '',
+  pipelineId: initialPipelineId,
   title: props.job?.title ?? '',
   city: props.job?.city ?? '',
   jobType: initialJobType,
-  status: (props.job?.status ?? 'draft') as JobStatus,
+  status: (props.job?.status ?? 'open') as JobStatus,
   salaryMin: props.job?.salaryMin != null ? String(props.job.salaryMin) : '',
   salaryMax: props.job?.salaryMax != null ? String(props.job.salaryMax) : '',
   salaryMonths: props.job?.salaryMonths != null ? String(props.job.salaryMonths) : '',
